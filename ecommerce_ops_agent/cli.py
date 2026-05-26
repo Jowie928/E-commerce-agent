@@ -6,6 +6,7 @@ from rich.table import Table
 
 from ecommerce_ops_agent.app import approve_action, run_tick
 from ecommerce_ops_agent.data.seed import seed_demo_data
+from ecommerce_ops_agent.evals.runner import run_evals
 
 app = typer.Typer(help="E-commerce Ops Agent CLI")
 console = Console()
@@ -57,6 +58,12 @@ def approve(
 @app.command()
 def reject(action_id: str) -> None:
     console.print(f"Rejected action {action_id}")
+
+
+@app.command()
+def eval(work_dir: Path = Path(".eval-runs")) -> None:
+    result = run_evals(work_dir)
+    console.print(f"Eval: {result.passed}/{result.total} passed, {result.failed} failed")
 
 
 if __name__ == "__main__":
