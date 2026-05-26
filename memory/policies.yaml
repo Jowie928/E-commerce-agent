@@ -1,0 +1,3 @@
+inventory:
+  high_risk_requires_approval: true
+  allow_auto_restock: false

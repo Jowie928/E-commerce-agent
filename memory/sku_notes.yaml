@@ -1,0 +1,9 @@
+SKU-A:
+  priority: true
+  note: 高毛利重点品，缺货风险需要优先处理
+SKU-B:
+  priority: false
+  note: 普通长尾品，低风险告警可延后处理
+SKU-C:
+  priority: true
+  note: 新品，销量波动时需要人工复核
