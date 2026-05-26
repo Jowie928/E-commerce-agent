@@ -2,6 +2,12 @@ from ecommerce_ops_agent.agent.schemas import Alert, EvidenceRef
 from ecommerce_ops_agent.gateway.data_gateway import InventoryContext
 
 
+def estimate_lead_time(context: InventoryContext) -> int:
+    transit_days = max((rule.standard_days for rule in context.transit_rules), default=0)
+    supplier_days = max((supplier.default_lead_time_days for supplier in context.suppliers), default=0)
+    return supplier_days + transit_days + context.reorder_policy.prep_days
+
+
 class InventoryRiskDetector:
     def detect(self, context: InventoryContext) -> list[Alert]:
         snapshots_by_sku = {item.sku: item for item in context.inventory_snapshots}
@@ -14,7 +20,7 @@ class InventoryRiskDetector:
 
             available = snapshot.on_hand + snapshot.in_transit
             days_until_stockout = available / product.daily_sales
-            lead_time_days = self._estimate_lead_time(context)
+            lead_time_days = estimate_lead_time(context)
             risk_gap = lead_time_days - days_until_stockout
 
             if days_until_stockout <= context.reorder_policy.high_risk_days or risk_gap > 0:
@@ -44,8 +50,3 @@ class InventoryRiskDetector:
                 )
 
         return alerts
-
-    def _estimate_lead_time(self, context: InventoryContext) -> int:
-        transit_days = max((rule.standard_days for rule in context.transit_rules), default=0)
-        supplier_days = max((supplier.default_lead_time_days for supplier in context.suppliers), default=0)
-        return supplier_days + transit_days + context.reorder_policy.prep_days

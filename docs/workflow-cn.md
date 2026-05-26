@@ -32,11 +32,21 @@
 
 为什么这样设计：把建议和执行拆开，确保写操作有明确的人工确认点和可审计记录。
 
+## agent explain
+
+用户看到什么：CLI 输出指定 SKU 的库存证据、预计断货时间、补货周期、供应缺口和建议 action。
+
+系统内部做什么：系统读取同一份库存上下文，复用 detector、planner 和 guardrail 的结果，生成 `InventoryExplanation`。它只解释，不执行工具。
+
+涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/agent/explainer.py`、`ecommerce_ops_agent/agent/schemas.py`、`ecommerce_ops_agent/cli.py`。
+
+为什么这样设计：解释必须绑定真实 evidence，不能只输出笼统话术；同时保持 LLM 未接入时也能稳定运行。
+
 ## agent eval
 
 用户看到什么：CLI 输出类似 `Eval: 1/1 passed, 0 failed`。
 
-系统内部做什么：`run_evals` 为默认 case 创建临时数据库，seed demo 数据，运行 tick，并检查是否命中 SKU-A high 风险和补货 action。
+系统内部做什么：`run_evals` 为默认 case 创建临时数据库，seed demo 数据，运行 tick 和 explain，并检查是否命中 SKU-A high 风险、补货 action 和结构化解释证据。
 
 涉及代码文件：`ecommerce_ops_agent/evals/cases.py`、`ecommerce_ops_agent/evals/runner.py`、`ecommerce_ops_agent/app.py`。
 

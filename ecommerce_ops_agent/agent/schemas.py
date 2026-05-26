@@ -25,3 +25,26 @@ class ActionProposal(BaseModel):
     reason: str
     evidence: list[EvidenceRef] = Field(default_factory=list)
     requires_approval: bool = True
+
+
+class TickSummary(BaseModel):
+    scanned_skus: int
+    alerts: int
+    high_risk_alerts: int
+    actions: int
+
+
+class InventoryExplanation(BaseModel):
+    sku: str
+    severity: str | None = None
+    on_hand: int
+    in_transit: int
+    available_stock: int
+    daily_sales: float
+    days_until_stockout: float | None = None
+    lead_time_days: int
+    risk_gap_days: float | None = None
+    recommended_action_id: str | None = None
+    requires_approval: bool = False
+    evidence: list[EvidenceRef] = Field(default_factory=list)
+    explanation: str

@@ -2,8 +2,9 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
+from ecommerce_ops_agent.agent.explainer import InventoryExplainer
 from ecommerce_ops_agent.agent.planner import RuleBasedPlanner
-from ecommerce_ops_agent.agent.schemas import ActionProposal, Alert
+from ecommerce_ops_agent.agent.schemas import ActionProposal, Alert, InventoryExplanation, TickSummary
 from ecommerce_ops_agent.detectors.inventory_risk import InventoryRiskDetector
 from ecommerce_ops_agent.gateway.data_gateway import DataGateway
 from ecommerce_ops_agent.guardrails.policy import GuardrailPolicy
@@ -14,6 +15,7 @@ from ecommerce_ops_agent.tools.registry import ToolRegistry, ToolResult
 class TickResult(BaseModel):
     alerts: list[Alert]
     actions: list[ActionProposal]
+    summary: TickSummary
 
 
 def run_tick(db_path: Path, trace_path: Path) -> TickResult:
@@ -41,8 +43,22 @@ def run_tick(db_path: Path, trace_path: Path) -> TickResult:
             action.requires_approval = decision.requires_approval
             guarded_actions.append(action)
 
-    trace.write("tick_finished", {"alerts": len(alerts), "actions": len(guarded_actions)})
-    return TickResult(alerts=alerts, actions=guarded_actions)
+    summary = TickSummary(
+        scanned_skus=len(context.products),
+        alerts=len(alerts),
+        high_risk_alerts=sum(1 for alert in alerts if alert.severity == "high"),
+        actions=len(guarded_actions),
+    )
+    trace.write(
+        "tick_finished",
+        {
+            "scanned_skus": summary.scanned_skus,
+            "alerts": summary.alerts,
+            "high_risk_alerts": summary.high_risk_alerts,
+            "actions": summary.actions,
+        },
+    )
+    return TickResult(alerts=alerts, actions=guarded_actions, summary=summary)
 
 
 def approve_action(db_path: Path, trace_path: Path, action_id: str) -> ToolResult:
@@ -62,3 +78,18 @@ def approve_action(db_path: Path, trace_path: Path, action_id: str) -> ToolResul
         },
     )
     return result
+
+
+def explain_sku(db_path: Path, trace_path: Path, sku: str) -> InventoryExplanation:
+    trace = TraceLogger(trace_path)
+    context = DataGateway(db_path).load_inventory_context()
+    explanation = InventoryExplainer().explain(context, sku)
+    trace.write(
+        "sku_explained",
+        {
+            "sku": sku,
+            "severity": explanation.severity,
+            "recommended_action_id": explanation.recommended_action_id,
+        },
+    )
+    return explanation

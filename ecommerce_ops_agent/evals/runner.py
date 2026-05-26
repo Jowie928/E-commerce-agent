@@ -2,7 +2,7 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from ecommerce_ops_agent.app import run_tick
+from ecommerce_ops_agent.app import explain_sku, run_tick
 from ecommerce_ops_agent.data.database import init_db
 from ecommerce_ops_agent.data.seed import seed_demo_data
 from ecommerce_ops_agent.evals.cases import DEFAULT_CASES
@@ -36,7 +36,19 @@ def run_evals(work_dir: Path) -> EvalResult:
             and action.target_ref == case.expected_alert_target
             for action in tick_result.actions
         )
-        ok = alert_match and action_match
+        explanation = explain_sku(
+            db_path=db_path,
+            trace_path=trace_path,
+            sku=case.expected_alert_target,
+        )
+        explanation_match = (
+            explanation.available_stock > 0
+            and explanation.daily_sales > 0
+            and explanation.days_until_stockout is not None
+            and explanation.lead_time_days > 0
+            and explanation.requires_approval is True
+        )
+        ok = alert_match and action_match and explanation_match
         if ok:
             passed += 1
         details.append(
@@ -45,6 +57,7 @@ def run_evals(work_dir: Path) -> EvalResult:
                 "passed": ok,
                 "alert_match": alert_match,
                 "action_match": action_match,
+                "explanation_match": explanation_match,
             }
         )
 

@@ -9,3 +9,4 @@ def test_eval_runner_reports_expected_stockout_case(tmp_path: Path):
     assert result.total == 1
     assert result.passed == 1
     assert result.failed == 0
+    assert result.details[0]["explanation_match"] is True
