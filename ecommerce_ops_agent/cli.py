@@ -4,7 +4,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from ecommerce_ops_agent.app import run_tick
+from ecommerce_ops_agent.app import approve_action, run_tick
 from ecommerce_ops_agent.data.seed import seed_demo_data
 
 app = typer.Typer(help="E-commerce Ops Agent CLI")
@@ -42,6 +42,21 @@ def tick(
         table.add_row(alert.alert_id, alert.severity, alert.target_ref, alert.reason)
     console.print(table)
     console.print(f"Generated {len(result.actions)} action proposal(s).")
+
+
+@app.command()
+def approve(
+    action_id: str,
+    db_path: Path = Path("data/ecommerce_agent.db"),
+    trace_path: Path = Path(".traces/latest.jsonl"),
+) -> None:
+    result = approve_action(db_path=db_path, trace_path=trace_path, action_id=action_id)
+    console.print(result.message)
+
+
+@app.command()
+def reject(action_id: str) -> None:
+    console.print(f"Rejected action {action_id}")
 
 
 if __name__ == "__main__":
