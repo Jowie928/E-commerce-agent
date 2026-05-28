@@ -1,1 +1,1 @@
-"""Data models and persistence helpers."""
+"""数据层：定义本地 SQLite 表结构、数据库连接和 demo 数据生成逻辑。"""

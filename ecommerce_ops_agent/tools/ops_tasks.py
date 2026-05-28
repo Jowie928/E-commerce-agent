@@ -7,9 +7,16 @@ from ecommerce_ops_agent.data.models import OpsTask
 
 
 def create_restock_task(db_path: Path, action: ActionProposal):
+    """把已批准的补货建议写成 OpsTask。
+
+    这是当前版本真正写入业务表的地方。
+    tick/explain 都不会走到这里，只有 approve 后 ToolRegistry 才会调用它。
+    """
     from ecommerce_ops_agent.tools.registry import ToolResult
 
     task_id = f"TASK-{action.action_id}"
+    # OpsTask 是用户批准后才产生的运营任务。
+    # payload_json 保存原始参数，source_ref 保存证据来源，方便后续审计。
     task = OpsTask(
         task_id=task_id,
         task_type="restock",

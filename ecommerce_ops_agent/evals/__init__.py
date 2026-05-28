@@ -1,1 +1,1 @@
-"""Deterministic evaluation cases."""
+"""评测层：用固定场景验证 Agent 的判断、建议和解释没有跑偏。"""

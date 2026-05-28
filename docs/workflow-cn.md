@@ -2,6 +2,43 @@
 
 下文中的 `agent` 是命令别名；当前项目可直接使用 `python -m ecommerce_ops_agent.cli`。
 
+当前有两种使用方式：
+
+```text
+CLI（命令行界面）：你在终端里输入命令。
+API（外部接口）：别的程序通过 HTTP 路由调用 Agent。
+```
+
+新版新增的核心是 `AgentRuntime`。它不是只打印一次命令结果，而是把一次目标执行保存成 AgentRun（Agent 运行），并记录每个步骤。
+
+如果只是试用，最短流程是：
+
+```powershell
+python -m ecommerce_ops_agent.cli demo
+python -m ecommerce_ops_agent.cli status
+python -m ecommerce_ops_agent.cli events
+python -m ecommerce_ops_agent.cli approve-latest
+python -m ecommerce_ops_agent.cli tasks
+```
+
+含义是：
+
+```text
+demo = 准备演示数据，并创建一次 AgentRun
+status = 查看最近一次 AgentRun
+events = 查看最近一次 AgentRun 的运行事件流
+approve-latest = 批准最近一次待审批动作
+tasks = 查看审批后创建的运营任务
+```
+
+默认配置文件是 `config/agent.yaml`。本机私密配置可以写到 `config/agent.local.yaml`，这个文件会被 `.gitignore` 忽略，适合保存 API key。
+
+配置优先级：
+
+```text
+CLI 参数 > 环境变量 > config/agent.local.yaml > config/agent.yaml > 代码默认值
+```
+
 ## agent seed
 
 用户看到什么：CLI 输出 demo 数据已写入数据库路径。
@@ -12,15 +49,29 @@
 
 为什么这样设计：先用可复现假数据验证业务闭环，避免接入真实数据库带来安全和隐私风险。
 
+## agent demo
+
+用户看到什么：CLI 自动准备 demo 数据，然后输出一次 AgentRun 的 Run ID、状态、动作建议和步骤表。
+
+系统内部做什么：`demo` 先调用 `seed_demo_data`，再调用 `AgentRuntime.start_run`。如果发现需要审批的动作，就停在 `waiting_for_approval`，并提示下一步可以运行 `approve-latest`。
+
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/data/seed.py`、`ecommerce_ops_agent/agent/runtime.py`。
+
+为什么这样设计：它是给人试用的简洁入口，不要求你先理解 `db_path`、`trace_path`、`RUN_ID` 和 `ACTION_ID`。
+
 ## agent tick
 
-用户看到什么：CLI 输出库存风险表格，并显示生成了多少个 action proposal。
+用户看到什么：CLI 输出库存风险表格，并显示生成了多少个 action proposal（动作建议）。动作建议里现在包含建议补货量、供应商和是否存在供应商缺口。
 
-系统内部做什么：`run_tick` 读取库存上下文，检测断货风险，规划补货 action，经过 guardrail 后返回待审批 actions，并写入 JSONL trace。
+系统内部做什么：`run_tick` 读取库存上下文，检测断货风险，规划补货 action，检查当前是否已有 pending（待处理）补货任务，经过 guardrail 后返回待审批 actions，并写入 JSONL trace。Planner（计划器）会用日均销量、补货周期、安全库存、MOQ（最小起订量）和供应商库存计算建议补货量。
 
 涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/gateway/data_gateway.py`、`ecommerce_ops_agent/detectors/inventory_risk.py`、`ecommerce_ops_agent/agent/planner.py`、`ecommerce_ops_agent/guardrails/policy.py`、`ecommerce_ops_agent/observability/trace.py`。
 
 为什么这样设计：主动扫描让 Agent 像运营助理一样发现问题，但 tick 阶段不写业务任务，降低误操作风险。
+
+SKU-A 当前示例：目标库存 230 件，当前可用 20 件，原始补货缺口 210 件；SUP-1 的 MOQ 是 50 件，取整后需要 250 件，但供应商只有 200 件，所以建议补货 200 件，并标记仍缺 10 件。
+
+如果 SKU-A 已经有 pending 补货任务，`tick` 会继续保留风险告警，但不会重复生成 `ACT-RESTOCK-SKU-A`。这表示 Agent 知道“这个问题已经进入任务处理队列”。
 
 ## agent approve
 
@@ -32,21 +83,195 @@
 
 为什么这样设计：把建议和执行拆开，确保写操作有明确的人工确认点和可审计记录。
 
+## agent run-goal
+
+用户看到什么：CLI 输出一个 Run ID（运行编号）、目标、状态、动作建议和步骤表。状态通常会停在 `waiting_for_approval`（等待审批）。
+
+系统内部做什么：`AgentRuntime.start_run(goal)` 创建一条 `AgentRunRecord`，然后依次执行 `observe_inventory`、`detect_risk`、`plan_action`、`check_guardrail`。如果有需要审批的动作，就追加 `wait_for_approval` 步骤，并把运行状态保存为 `waiting_for_approval`。
+
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/runtime.py`、`ecommerce_ops_agent/data/models.py`、`ecommerce_ops_agent/gateway/data_gateway.py`、`ecommerce_ops_agent/detectors/inventory_risk.py`、`ecommerce_ops_agent/agent/planner.py`、`ecommerce_ops_agent/guardrails/policy.py`。
+
+为什么这样设计：这一步让项目更接近真正 Agent。它不只是“跑一个命令后结束”，而是有运行编号、步骤记录、暂停状态和后续恢复入口。
+
+示例：
+
+```powershell
+python -m ecommerce_ops_agent.cli run-goal "检查库存并提出补货建议"
+```
+
+内部顺序：
+
+```text
+run-goal
+  -> AgentRuntime.start_run
+      -> 保存 AgentRunRecord
+      -> observe_inventory（观察库存）
+      -> detect_risk（检测风险）
+      -> plan_action（生成动作建议）
+      -> check_guardrail（安全检查）
+      -> wait_for_approval（暂停等待审批）
+```
+
+## agent run-status
+
+用户看到什么：CLI 输出某次 AgentRun 的当前状态和每一步记录。
+
+系统内部做什么：`AgentRuntime.get_run(run_id)` 从数据库读取 `AgentRunRecord` 和对应的 `AgentRunStepRecord`，再组装成 `AgentRunView` 给 CLI 打印。
+
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/runtime.py`、`ecommerce_ops_agent/data/models.py`。
+
+为什么这样设计：真实 Agent 需要能被追踪。你不能只知道最终结果，还要知道它卡在哪一步、为什么卡住、等待哪个动作审批。
+
+示例：
+
+```powershell
+python -m ecommerce_ops_agent.cli run-status RUN-xxxxxxxxxxxx
+```
+
+## agent status
+
+用户看到什么：CLI 输出最近一次 AgentRun 的当前状态和每一步记录。
+
+系统内部做什么：如果你不传 `run_id`，`status` 会从 `AgentRunRecord` 里找到最近一次运行，再调用 `AgentRuntime.get_run`。
+
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/runtime.py`、`ecommerce_ops_agent/data/models.py`。
+
+为什么这样设计：试用时不需要手动复制 Run ID。需要精确查看某一次运行时，仍然可以用 `run-status RUN_ID`。
+
+## agent events
+
+用户看到什么：CLI 输出最近一次 AgentRun 的事件表，例如 `observe_inventory`、`detect_risk`、`plan_action`、`check_guardrail`、`wait_for_approval`。
+
+系统内部做什么：如果你不传 `run_id`，`events` 会读取最近一次 `AgentRunRecord`，再调用 `AgentRuntime.get_events(run_id)`，把 `AgentRunStepRecord` 转成事件流。
+
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/runtime.py`、`ecommerce_ops_agent/data/models.py`。
+
+为什么这样设计：`status` 更像状态页，`events` 更像运行日志。后续前端可以直接用事件流展示 Agent 正在做什么。
+
+## agent run-approve
+
+用户看到什么：CLI 输出同一个 Run ID 的新状态。审批后状态会变成 `completed`（已完成），步骤里会多出 `execute_tool` 和 `record_result`。
+
+系统内部做什么：`AgentRuntime.approve_run(run_id, action_id)` 读取之前暂停的运行，从 `result_json` 里找到对应 action，调用 `ToolRegistry.execute` 执行白名单工具，创建 `OpsTask`，然后更新运行状态。
+
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/runtime.py`、`ecommerce_ops_agent/tools/registry.py`、`ecommerce_ops_agent/tools/ops_tasks.py`、`ecommerce_ops_agent/data/models.py`。
+
+为什么这样设计：这就是“暂停 -> 人工审批 -> 恢复执行”的最小闭环。相比旧的 `approve ACTION_ID`，它能保留这次 AgentRun 的完整上下文和步骤。
+
+示例：
+
+```powershell
+python -m ecommerce_ops_agent.cli run-approve RUN-xxxxxxxxxxxx ACT-RESTOCK-SKU-A
+```
+
+## agent approve-latest
+
+用户看到什么：CLI 自动批准最近一次 `waiting_for_approval` 的 AgentRun，并输出更新后的运行状态。正常会变成 `completed`。
+
+系统内部做什么：`approve-latest` 会查找最近一条状态为 `waiting_for_approval` 的 `AgentRunRecord`，读取它的第一个 `action_id`，再调用 `AgentRuntime.approve_run`。
+
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/runtime.py`、`ecommerce_ops_agent/tools/registry.py`、`ecommerce_ops_agent/tools/ops_tasks.py`。
+
+为什么这样设计：试用时不需要手动复制 Run ID 和 Action ID。它默认批准最近一次待审批动作，所以仍然保留了“人工明确批准”这个步骤。
+
+## agent serve
+
+用户看到什么：CLI 显示 API server 启动地址，默认是 `http://127.0.0.1:8000`。
+
+系统内部做什么：`serve` 读取配置文件，创建 `create_api_app(db_path, trace_path)`，然后用 uvicorn 启动 FastAPI app。
+
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/api.py`。
+
+为什么这样设计：这一步让 Agent 不再只能通过命令行试用。前端、脚本或其他服务可以通过 HTTP 调用同一套 AgentRuntime。
+
+示例：
+
+```powershell
+python -m ecommerce_ops_agent.cli serve
+python -m ecommerce_ops_agent.cli serve --host 0.0.0.0 --port 9010
+```
+
+## agent tasks
+
+用户看到什么：CLI 输出当前 OpsTask（运营任务）列表，包括任务 ID、SKU、状态、建议补货量和供应商。
+
+系统内部做什么：`list_tasks` 查询 `OpsTask` 表，把 `payload_json` 里的补货参数解析成 `OpsTaskView`，再交给 CLI 打印。
+
+涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/data/models.py`。
+
+为什么这样设计：approve 之后不能让任务只躺在数据库里。`tasks` 是查看任务状态的入口。
+
+## agent complete
+
+用户看到什么：CLI 输出任务已完成。
+
+系统内部做什么：`complete_task` 找到指定 OpsTask，把状态改成 `completed`，把 `actual_quantity` 和 `completion_note` 写回 `payload_json`，同时写入 `AgentDecision` 和 `task_completed` trace。
+
+涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/data/models.py`、`ecommerce_ops_agent/observability/trace.py`。
+
+为什么这样设计：这是本地任务闭环，不代表系统自动向供应商采购，也不自动修改真实库存。
+
+## agent cancel
+
+用户看到什么：CLI 输出任务已取消。
+
+系统内部做什么：`cancel_task` 找到指定 OpsTask，把状态改成 `cancelled`，把 `cancel_reason` 写回 `payload_json`，同时写入 `AgentDecision` 和 `task_cancelled` trace。
+
+涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/data/models.py`、`ecommerce_ops_agent/observability/trace.py`。
+
+为什么这样设计：取消也是一种人工处理结果，应该保留原因，方便以后复盘 Agent 的建议质量。
+
+## agent reject
+
+用户看到什么：CLI 输出已拒绝指定 action，并显示拒绝原因。
+
+系统内部做什么：`reject_action` 不执行工具，但会把拒绝结果写入 `AgentDecision` 表，并写入 `action_rejected` trace。
+
+涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/data/models.py`、`ecommerce_ops_agent/observability/trace.py`。
+
+为什么这样设计：拒绝也是一种运营决策。记录拒绝原因后，后续可以复盘哪些建议经常被用户否决。
+
 ## agent explain
 
-用户看到什么：CLI 输出指定 SKU 的库存证据、预计断货时间、补货周期、供应缺口和建议 action。
+用户看到什么：CLI 输出指定 SKU 的库存证据、预计断货时间、补货周期、供应缺口、建议 action、建议补货量和建议供应商。如果已有 pending 补货任务，也会显示任务 ID。
 
-系统内部做什么：系统读取同一份库存上下文，复用 detector、planner 和 guardrail 的结果，生成 `InventoryExplanation`。它只解释，不执行工具。
+系统内部做什么：系统读取同一份库存上下文，复用 detector、planner 和 guardrail 的结果，查询当前 SKU 是否已有 pending 补货任务，并从 `MemoryStore` 读取 SKU 业务备注，生成 `InventoryExplanation`。它只解释，不执行工具。补货量和供应商来自 Planner，不是 Explainer 自己重新计算。
 
-涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/agent/explainer.py`、`ecommerce_ops_agent/agent/schemas.py`、`ecommerce_ops_agent/cli.py`。
+涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/agent/explainer.py`、`ecommerce_ops_agent/agent/schemas.py`、`ecommerce_ops_agent/memory/store.py`、`ecommerce_ops_agent/cli.py`。
 
 为什么这样设计：解释必须绑定真实 evidence，不能只输出笼统话术；同时保持 LLM 未接入时也能稳定运行。
+
+可选 LLM：加 `--llm` 后，系统会先生成结构化解释，再把这些字段交给 LLM 润色文本。LLM 不能改变库存、销量、断货时间、供应缺口、建议补货量、供应商、已有任务状态、建议动作和审批状态。
+
+## agent ask
+
+用户看到什么：CLI 输出识别出的意图、相关 SKU 或 action，以及回答文本。
+
+系统内部做什么：`IntentRouter` 用规则判断问题属于 SKU 解释、库存风险、动作建议还是运营报告，然后调用已有的 `explain_sku`、`run_tick` 或 `generate_report`。默认不调用 LLM。
+
+涉及代码文件：`ecommerce_ops_agent/agent/intent_router.py`、`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/cli.py`。
+
+为什么这样设计：先让 Agent 具备“可询问”的入口，但仍然复用已有确定性流程，避免大模型未接入前出现不稳定回答。
+
+可选 LLM：加 `--llm` 后，LLM 只润色最终回答文本。意图路由和业务证据仍由本地代码生成。
+
+## agent report
+
+用户看到什么：CLI 输出本次扫描 SKU 数、告警数、高风险数、建议动作、建议补货量、供应商和待处理任务数量。
+
+系统内部做什么：`generate_report` 复用 `run_tick` 的巡检结果，并查询 `OpsTask` 表统计 pending 任务，然后写入 `report_generated` trace。
+
+涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/data/models.py`。
+
+为什么这样设计：report 是一个轻量 monitor report（监控摘要），比 trace-summary 更接近运营视角。
+
+可选 LLM：加 `--llm` 后，LLM 会把结构化摘要改写成更自然的运营报告，但不会改变统计数字。
 
 ## agent eval
 
 用户看到什么：CLI 输出类似 `Eval: 1/1 passed, 0 failed`。
 
-系统内部做什么：`run_evals` 为默认 case 创建临时数据库，seed demo 数据，运行 tick 和 explain，并检查是否命中 SKU-A high 风险、补货 action 和结构化解释证据。
+系统内部做什么：`run_evals` 为默认 case 创建临时数据库，seed demo 数据，运行 tick、explain、ask、report、reject、approve、tasks 和 complete，并检查是否命中 SKU-A high 风险、补货 action、供应商感知补货计划、结构化解释证据、业务记忆、报告摘要、拒绝记录和任务闭环。测试套件还覆盖了 `AgentRuntime` 和 FastAPI API 路由。
 
 涉及代码文件：`ecommerce_ops_agent/evals/cases.py`、`ecommerce_ops_agent/evals/runner.py`、`ecommerce_ops_agent/app.py`。
 
@@ -61,3 +286,49 @@
 涉及代码文件：`ecommerce_ops_agent/observability/metrics.py`、`ecommerce_ops_agent/observability/trace.py`、`ecommerce_ops_agent/cli.py`。
 
 为什么这样设计：trace summary 是最小监控面板，帮助运营和开发快速确认 Agent 做了什么、产生了多少风险和建议。
+
+## API routes
+
+API 是 Application Programming Interface（应用程序接口），这里指 FastAPI 提供的 HTTP 路由。它适合以后接前端或其他服务。
+
+当前已实现路由：
+
+```text
+GET  /health
+POST /agent/runs
+GET  /agent/runs/{run_id}
+GET  /agent/runs/{run_id}/events
+POST /agent/runs/{run_id}/approve
+GET  /tasks
+POST /tasks/{task_id}/complete
+POST /tasks/{task_id}/cancel
+```
+
+API 内部做什么：
+
+```text
+POST /agent/runs
+  -> AgentRuntime.start_run
+
+GET /agent/runs/{run_id}
+  -> AgentRuntime.get_run
+
+GET /agent/runs/{run_id}/events
+  -> AgentRuntime.get_events
+
+POST /agent/runs/{run_id}/approve
+  -> AgentRuntime.approve_run
+
+GET /tasks
+  -> list_tasks
+
+POST /tasks/{task_id}/complete
+  -> complete_task
+
+POST /tasks/{task_id}/cancel
+  -> cancel_task
+```
+
+涉及代码文件：`ecommerce_ops_agent/api.py`、`ecommerce_ops_agent/agent/runtime.py`、`ecommerce_ops_agent/app.py`。
+
+当前注意点：API 已有启动命令和自动化测试，但还没有生产部署鉴权。

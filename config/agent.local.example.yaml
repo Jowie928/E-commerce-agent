@@ -1,0 +1,4 @@
+llm:
+  enabled: true
+  model: ""
+  api_key: ""

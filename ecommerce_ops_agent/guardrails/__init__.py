@@ -1,1 +1,1 @@
-"""Safety policies for controlled agent actions."""
+"""安全护栏层：决定动作是否允许，以及是否必须人工审批。"""

@@ -96,6 +96,25 @@ class OpsTask(SQLModel, table=True):
     created_at: datetime = Field(default_factory=utc_now)
 
 
+class AgentRunRecord(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    run_id: str = Field(index=True, unique=True)
+    goal: str
+    status: str = Field(index=True)
+    result_json: str = "{}"
+    created_at: datetime = Field(default_factory=utc_now)
+
+
+class AgentRunStepRecord(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    run_id: str = Field(index=True)
+    step_name: str
+    status: str
+    summary: str = ""
+    payload_json: str = "{}"
+    created_at: datetime = Field(default_factory=utc_now)
+
+
 class AgentDecision(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     run_id: str = Field(index=True)

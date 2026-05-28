@@ -1,1 +1,1 @@
-"""Trace and metrics helpers."""
+"""可观测层：记录 Agent 运行过程，并汇总运行指标。"""

@@ -23,6 +23,14 @@ def test_explain_sku_returns_structured_inventory_evidence(tmp_path: Path):
     assert explanation.lead_time_days == 16
     assert explanation.risk_gap_days == 14.0
     assert explanation.recommended_action_id == "ACT-RESTOCK-SKU-A"
+    assert explanation.suggested_quantity == 200
+    assert explanation.target_stock == 230
+    assert explanation.supplier_code == "SUP-1"
+    assert explanation.supplier_name == "Demo Supplier One"
+    assert explanation.supplier_limited is True
+    assert explanation.unfilled_quantity == 10
     assert explanation.requires_approval is True
     assert "当前可用库存 20" in explanation.explanation
+    assert "建议向 SUP-1" in explanation.explanation
+    assert "补货 200 件" in explanation.explanation
     assert trace_path.exists()

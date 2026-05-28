@@ -1,1 +1,1 @@
-"""Agent schemas and planning logic."""
+"""Agent 核心层：定义告警、动作建议、解释对象，并生成建议。"""

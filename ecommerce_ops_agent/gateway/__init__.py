@@ -1,1 +1,1 @@
-"""Read-only business data gateway."""
+"""数据网关层：把数据库里的多张表整理成一次决策所需的只读上下文。"""

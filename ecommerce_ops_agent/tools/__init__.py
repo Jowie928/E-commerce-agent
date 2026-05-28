@@ -1,1 +1,1 @@
-"""Whitelisted executable tools."""
+"""工具层：只放允许被 Agent 执行的白名单工具。"""

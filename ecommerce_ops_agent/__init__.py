@@ -1,1 +1,1 @@
-"""E-commerce operations agent package."""
+"""电商运营 Agent 包：当前版本提供本地库存巡检、解释、审批和评测能力。"""

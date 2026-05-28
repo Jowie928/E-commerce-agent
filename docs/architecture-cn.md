@@ -2,20 +2,22 @@
 
 ## 1. 这个 Agent 解决什么问题
 
-第一版解决一个具体运营问题：库存运营人员需要每天识别哪些 SKU 快断货、为什么危险、下一步应该创建什么任务。Agent 不直接采购，也不越过用户执行高风险动作，而是生成可审计的告警和补货建议。
+当前版本解决一个具体运营问题：库存运营人员需要每天识别哪些 SKU 快断货、为什么危险、下一步应该创建什么任务，以及这些本地任务后来有没有被完成或取消。Agent 不直接采购，也不越过用户执行高风险动作，而是生成可审计的告警、补货建议、解释、报告、任务状态、Agent 运行步骤和人工决策记录。
 
-## 2. 为什么第一版不用 LangGraph / Rivet
+## 2. 为什么当前不用 LangGraph / Rivet
 
-当前流程短、边界清楚、风险点明确。直接引入大型 agent 编排框架会增加调试成本和隐式状态，不利于解释每一步为什么发生。第一版先用普通 Python workflow 保持透明，等订单、退款、自然语言路由和长期记忆复杂起来后，再评估是否需要 LangGraph、Rivet 或 MCP 包装。
+当前流程短、边界清楚、风险点明确。直接引入大型 agent 编排框架会增加调试成本和隐式状态，不利于解释每一步为什么发生。现在先用普通 Python workflow 和轻量 AgentRuntime 保持透明，等订单、退款、自然语言路由和长期记忆复杂起来后，再评估是否需要 LangGraph、Rivet 或 MCP 包装。
 
 ## 3. workflow-first 是什么意思
 
-workflow-first 指业务流程由代码控制，而不是让模型自由决定下一步。`run_tick` 的顺序固定为读取数据、检测风险、生成计划、检查 guardrail、写 trace。LLM 后续只适合做解释、摘要和建议文本，不负责绕过审批直接调用写工具。
+workflow-first 指业务流程由代码控制，而不是让模型自由决定下一步。旧的直接命令会走 `run_tick`：读取数据、检测风险、生成计划、检查 guardrail、写 trace。新版 `AgentRuntime` 会把同一条链路记录成一次 AgentRun：观察库存、检测风险、生成计划、检查安全护栏、等待审批、审批后恢复执行工具。当前 LLM 只接在解释、问答和报告文本层，不负责判断风险、生成补货数量、绕过审批或直接调用写工具。
 
 ## 4. Harness 有哪些组件
 
-- CLI: `ecommerce_ops_agent/cli.py`，提供 seed、tick、approve、eval、trace-summary 等命令。
-- App workflow: `ecommerce_ops_agent/app.py`，串联主动扫描和审批流程。
+- CLI: `ecommerce_ops_agent/cli.py`，提供 demo、status、events、approve-latest、serve 等简洁试用和服务启动命令，也保留 seed、tick、explain、ask、report、run-goal、run-status、run-approve、approve、tasks、complete、cancel、reject、eval、trace-summary 等显式调试命令。
+- Agent Runtime: `ecommerce_ops_agent/agent/runtime.py`，把一次目标执行保存为可暂停、可恢复的 AgentRun。
+- API: `ecommerce_ops_agent/api.py`，提供 FastAPI 路由，让外部系统创建运行、查看运行、审批运行和处理任务。
+- App workflow: `ecommerce_ops_agent/app.py`，串联主动扫描、解释、问答、报告和传统审批流程。
 - Data layer: `ecommerce_ops_agent/data/`，定义 SQLite 模型、初始化和 demo seed。
 - Memory: `memory/` 和 `ecommerce_ops_agent/memory/`，保存可编辑的业务背景。
 - Observability: `ecommerce_ops_agent/observability/`，写入 JSONL trace 并汇总指标。
@@ -23,22 +25,83 @@ workflow-first 指业务流程由代码控制，而不是让模型自由决定�
 ## 5. 核心组件职责
 
 - DataGateway: 只读业务上下文入口，屏蔽 SQL 查询细节。
+- AgentRuntime: 当前真正接近 agent loop 的核心。它接收 goal（目标），按固定步骤观察、检测、计划、检查、暂停等待审批，并在人工批准后恢复执行工具。
+- AgentRun state machine: 用状态机约束运行迁移，当前主路径是 `created -> running -> waiting_for_approval -> approved -> executing -> completed`。
+- Runtime events: 把 `AgentRunStepRecord` 转成事件流，供 CLI `events` 和 API `/agent/runs/{run_id}/events` 展示。
+- Simple CLI: `demo` 会自动准备数据并创建 AgentRun；`status` 默认查看最近一次运行；`approve-latest` 默认批准最近一次等待审批的动作。
+- AgentRunRecord: AgentRun（Agent 运行）的数据库记录，保存 run_id、goal、status 和 result_json。
+- AgentRunStepRecord: AgentRun 的步骤记录，保存每一步的 step_name、status、summary 和 payload_json。
 - Detector: 当前是 `InventoryRiskDetector`，把库存上下文转成 `Alert`。
-- Planner: 当前是 `RuleBasedPlanner`，把 `Alert` 转成 `ActionProposal`。
-- Explainer: 当前是 `InventoryExplainer`，把 SKU 库存、销量、断货时间、补货周期和 action proposal 组织成可读解释。
+- Planner: 当前是 `RuleBasedPlanner`，把 `Alert` 转成 `ActionProposal`。新版会根据日均销量、补货周期、安全库存、MOQ（最小起订量）和供应商库存计算建议补货量，并记录供应商缺口。
+- IntentRouter: 当前是规则版 `IntentRouter`，把 `ask` 问题分发到解释、巡检、动作建议或报告。
+- Explainer: 当前是 `InventoryExplainer`，把 SKU 库存、销量、断货时间、补货周期、业务记忆和 action proposal 组织成可读解释。
+- LLM client: 当前是 `OpenAIResponsesClient`，可选调用 OpenAI Responses API 润色解释、问答和报告文本。
+- LLM prompts: 把结构化证据转换成受控 prompt，明确要求模型不能新增证据、不能改变审批和执行结论。
 - Guardrail: 检查 action 是否在白名单中，以及是否必须人工审批。
 - ToolRegistry: 只执行注册过的工具，当前工具是创建补货 OpsTask。
+- Task lifecycle: `list_tasks`、`complete_task`、`cancel_task` 负责本地任务查看、完成和取消。
+- FastAPI API: 当前提供 `/health`、`/agent/runs`、`/agent/runs/{run_id}`、`/agent/runs/{run_id}/events`、`/agent/runs/{run_id}/approve`、`/tasks`、`/tasks/{task_id}/complete`、`/tasks/{task_id}/cancel`。
 - TraceLogger: 记录 tick、guardrail、approval 等事件，方便复盘。
-- EvalRunner: 用固定 demo 场景验证 Agent 能发现风险并生成动作。
+- EvalRunner: 用固定 demo 场景验证 Agent 能发现风险、生成动作、解释原因、回答 ask、生成 report、记录 reject。
 
-## 6. 第一版 sandbox 怎么做
+## 6. 当前 sandbox 怎么做
 
-第一版的 sandbox 是轻量控制：写操作必须经过 `ToolRegistry`，工具类型必须在 `GuardrailPolicy` 白名单中，高风险补货动作必须人工 approve。`tick` 和 `explain` 只生成告警、建议和解释，不写任务；只有 `approve ACTION_ID` 才会执行工具并写入数据库。
+当前版本的 sandbox 是轻量控制：写操作必须经过明确入口。`approve ACTION_ID` 会通过 `ToolRegistry` 执行白名单工具并写入 `OpsTask`；`run-approve RUN_ID ACTION_ID` 和 `approve-latest` 会恢复暂停的 AgentRun 并执行白名单工具；`complete TASK_ID` 和 `cancel TASK_ID` 只更新本地任务状态并记录人工处理结果；`reject ACTION_ID` 只写 `AgentDecision` 和 trace，不执行工具。`tick`、`explain`、`ask`、`report`、`demo`、`status`、`run-goal` 和 `run-status` 不直接创建运营任务，除非后续通过明确审批恢复执行。
 
-## 7. 后续扩展方向
+LLM 也在这个边界内：它只能改写人类可读文本。即使启用 `--llm`，结构化字段仍来自确定性代码，例如库存、日均销量、断货时间、供应缺口、建议补货量、供应商、已有任务状态、建议动作和审批状态。
+
+## 7. LLM 配置
+
+默认不启用 LLM。要启用，需要设置：
+
+```text
+OPENAI_API_KEY = OpenAI API key
+OPENAI_MODEL = 要调用的模型
+LLM_ENABLED = 可选；CLI 里也可以直接用 --llm
+```
+
+也可以把私密配置放在 `config/agent.local.yaml`，这个文件会被 `.gitignore` 忽略：
+
+```yaml
+llm:
+  enabled: true
+  model: "你要使用的模型"
+  api_key: "你的 OpenAI API key"
+```
+
+可提交的默认配置放在 `config/agent.yaml`，只保存非敏感默认值，例如数据库路径、trace 路径、memory 路径、LLM base URL 和超时时间。
+
+配置优先级：
+
+```text
+CLI 参数 > 环境变量 > config/agent.local.yaml > config/agent.yaml > 代码默认值
+```
+
+支持 LLM 的命令：
+
+```text
+explain
+ask
+report
+```
+
+不支持 LLM 直接执行：
+
+```text
+approve
+tasks
+complete
+cancel
+reject
+ToolRegistry
+```
+
+## 8. 后续扩展方向
 
 - MCP: 把现有工具包装成 MCP server，但仍保留白名单和审批。
+- API server: 当前已有 FastAPI app factory 和 `serve` 启动命令，后续可以补充鉴权和前端调用示例。
+- Runtime policy: 让 `AgentRuntime` 支持更多 goal 类型，而不是现在只跑库存巡检链路。
 - Reflection: 读取 trace 和 eval 结果，生成候选 memory，先进入 `pending_memory.md`。
 - 订单: 增加履约异常 detector 和订单上下文 gateway。
 - 退款: 增加退款/退货风险 detector，但默认只建议、不执行。
-- LLM: 用于解释 evidence、整理运营建议和自然语言 ask 路由。
+- LLM: 后续可用于更强的意图路由和多轮问答，但仍不直接控制写工具。

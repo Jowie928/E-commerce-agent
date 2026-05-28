@@ -1,1 +1,1 @@
-"""Business risk detectors."""
+"""风险检测层：把业务上下文转换成 Agent 可以处理的告警。"""

@@ -1,0 +1,14 @@
+database:
+  path: data/ecommerce_agent.db
+
+trace:
+  path: .traces/latest.jsonl
+
+memory:
+  path: memory
+
+llm:
+  enabled: false
+  model: ""
+  base_url: https://api.openai.com/v1
+  timeout_seconds: 30

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 from sqlmodel import select
@@ -23,3 +24,6 @@ def test_approve_action_executes_restock_task(tmp_path: Path):
     with get_session(db_path) as session:
         tasks = session.exec(select(OpsTask)).all()
     assert len(tasks) == 1
+    payload = json.loads(tasks[0].payload_json)
+    assert payload["suggested_quantity"] == 200
+    assert payload["supplier_code"] == "SUP-1"

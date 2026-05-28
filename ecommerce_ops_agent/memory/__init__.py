@@ -1,1 +1,1 @@
-"""Business memory loading utilities."""
+"""业务记忆层：读取 SKU 备注、策略、供应商说明等人工维护的背景信息。"""
