@@ -3,7 +3,7 @@ from sqlmodel import select
 
 from ecommerce_ops_agent.cli import app
 from ecommerce_ops_agent.data.database import get_session, init_db
-from ecommerce_ops_agent.data.models import AgentRunRecord
+from ecommerce_ops_agent.data.models import AgentRunRecord, WorkerJobRecord, utc_now
 from ecommerce_ops_agent.data.seed import seed_demo_data
 
 
@@ -488,3 +488,53 @@ def test_cli_trigger_and_inbox_show_background_work_queue(tmp_path):
 
     assert skipped_result.exit_code == 0
     assert "已有等待审批的 AgentRun" in skipped_result.stdout
+
+
+def test_cli_retry_job_retries_failed_worker_job(tmp_path):
+    db_path = tmp_path / "retry.db"
+    trace_path = tmp_path / "retry-trace.jsonl"
+    config_path = tmp_path / "agent.yaml"
+    local_config_path = tmp_path / "agent.local.yaml"
+    config_path.write_text(
+        "\n".join(
+            [
+                "database:",
+                f"  path: {db_path.as_posix()}",
+                "trace:",
+                f"  path: {trace_path.as_posix()}",
+                "memory:",
+                "  path: memory",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    init_db(db_path)
+    seed_demo_data(db_path)
+    with get_session(db_path) as session:
+        session.add(
+            WorkerJobRecord(
+                job_id="JOB-FAILED",
+                trigger_type="scheduled",
+                status="failed",
+                error_message="database unavailable",
+                retry_count=0,
+                max_retries=1,
+                finished_at=utc_now(),
+            )
+        )
+        session.commit()
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "retry-job",
+            "JOB-FAILED",
+            "--config-path",
+            str(config_path),
+            "--local-config-path",
+            str(local_config_path),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "waiting_for_approval" in result.stdout

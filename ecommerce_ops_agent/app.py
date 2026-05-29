@@ -27,6 +27,7 @@ from ecommerce_ops_agent.guardrails.policy import GuardrailPolicy
 from ecommerce_ops_agent.llm.client import TextGenerator
 from ecommerce_ops_agent.llm.prompts import build_report_prompt, build_sku_explanation_prompt
 from ecommerce_ops_agent.memory.store import MemoryStore
+from ecommerce_ops_agent.observability.audit import record_audit_event
 from ecommerce_ops_agent.observability.trace import TraceLogger
 from ecommerce_ops_agent.tools.registry import ToolRegistry, ToolResult
 
@@ -120,7 +121,14 @@ def run_tick(db_path: Path, trace_path: Path) -> TickResult:
     return TickResult(alerts=alerts, actions=guarded_actions, summary=summary)
 
 
-def approve_action(db_path: Path, trace_path: Path, action_id: str) -> ToolResult:
+def approve_action(
+    db_path: Path,
+    trace_path: Path,
+    action_id: str,
+    actor: str = "local-user",
+    source: str = "app",
+    request_id: str | None = None,
+) -> ToolResult:
     """执行一个被用户批准的动作建议。
 
     参数：
@@ -153,6 +161,15 @@ def approve_action(db_path: Path, trace_path: Path, action_id: str) -> ToolResul
             "success": result.success,
             "message": result.message,
         },
+    )
+    record_audit_event(
+        db_path,
+        actor=actor,
+        source=source,
+        action="approve_action",
+        target_ref=action_id,
+        request_id=request_id,
+        detail={"success": result.success, "message": result.message},
     )
     return result
 
@@ -348,6 +365,9 @@ def reject_action(
     trace_path: Path,
     action_id: str,
     reason: str = "用户拒绝",
+    actor: str = "local-user",
+    source: str = "app",
+    request_id: str | None = None,
 ) -> ActionDecisionResult:
     """记录用户拒绝某个动作建议。
 
@@ -373,6 +393,15 @@ def reject_action(
             "reason": reason,
         },
     )
+    record_audit_event(
+        db_path,
+        actor=actor,
+        source=source,
+        action="reject_action",
+        target_ref=action_id,
+        request_id=request_id,
+        detail={"reason": reason},
+    )
     return ActionDecisionResult(
         action_id=action_id,
         outcome="rejected",
@@ -397,6 +426,9 @@ def complete_task(
     task_id: str,
     actual_quantity: int,
     note: str = "用户标记完成",
+    actor: str = "local-user",
+    source: str = "app",
+    request_id: str | None = None,
 ) -> OpsTaskMutationResult:
     """把一个 OpsTask 标记为 completed，并记录实际处理结果。"""
     trace = TraceLogger(trace_path)
@@ -430,6 +462,15 @@ def complete_task(
             "note": note,
         },
     )
+    record_audit_event(
+        db_path,
+        actor=actor,
+        source=source,
+        action="complete_task",
+        target_ref=task_id,
+        request_id=request_id,
+        detail={"actual_quantity": actual_quantity, "note": note},
+    )
     return OpsTaskMutationResult(
         task_id=task_id,
         status="completed",
@@ -442,6 +483,9 @@ def cancel_task(
     trace_path: Path,
     task_id: str,
     reason: str,
+    actor: str = "local-user",
+    source: str = "app",
+    request_id: str | None = None,
 ) -> OpsTaskMutationResult:
     """把一个 OpsTask 标记为 cancelled，并记录取消原因。"""
     trace = TraceLogger(trace_path)
@@ -472,6 +516,15 @@ def cancel_task(
             "task_id": task_id,
             "reason": reason,
         },
+    )
+    record_audit_event(
+        db_path,
+        actor=actor,
+        source=source,
+        action="cancel_task",
+        target_ref=task_id,
+        request_id=request_id,
+        detail={"reason": reason},
     )
     return OpsTaskMutationResult(
         task_id=task_id,

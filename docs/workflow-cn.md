@@ -49,7 +49,7 @@ inbox = 查看等待审批的 AgentRun 和 pending 任务
 approve-latest = 批准最近一次待审批动作
 ```
 
-默认配置文件是 `config/agent.yaml`。本机私密配置可以写到 `config/agent.local.yaml`，这个文件会被 `.gitignore` 忽略，适合保存 API key。
+默认配置文件是 `config/agent.yaml`。本机私密配置可以写到 `config/agent.local.yaml`，这个文件会被 `.gitignore` 忽略，适合保存 LLM API key 和 Agent API token。
 
 配置优先级：
 
@@ -196,11 +196,11 @@ python -m ecommerce_ops_agent.cli run-approve RUN-xxxxxxxxxxxx ACT-RESTOCK-SKU-A
 
 用户看到什么：CLI 输出一次由后台工作器触发出来的 AgentRun。如果已经有 AgentRun 停在 `waiting_for_approval`，默认会提示跳过，不重复生成同样的待审批建议。
 
-系统内部做什么：`trigger` 读取配置里的 `worker.goal`，创建 `AgentWorker(db_path, trace_path)`，然后调用 `trigger_once()`。`AgentWorker` 会先查 `Inbox`，如果已有等待审批的 Run，就写入 `agent_worker_skipped` trace 并返回；如果没有，就调用 `AgentRuntime.start_run` 创建新的 Run。
+系统内部做什么：`trigger` 读取配置里的 `worker.goal`，创建 `AgentWorker(db_path, trace_path)`，然后调用 `trigger_once()`。`AgentWorker` 会先创建一条 `WorkerJobRecord`（worker job，后台任务运行记录），再抢一把 `WorkerLockRecord`（worker lock，运行锁）。如果锁已存在，说明可能已有 worker 在跑，本轮跳过；如果已有等待审批的 Run，也会跳过；如果都没有，就调用 `AgentRuntime.start_run` 创建新的 Run。
 
 涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/worker.py`、`ecommerce_ops_agent/agent/inbox.py`、`ecommerce_ops_agent/agent/runtime.py`。
 
-为什么这样设计：这一步让 Agent 不再只靠人手动 `run-goal`。后台工作器可以按规则产生待审批事项，但仍然不会越过人工审批。
+为什么这样设计：这一步让 Agent 不再只靠人手动 `run-goal`。后台工作器可以按规则产生待审批事项，但仍然不会越过人工审批。job 记录让你知道每次后台触发是 completed（完成）、skipped（跳过）还是 failed（失败）；运行锁避免同一个本地 worker 同时触发两轮。
 
 示例：
 
@@ -225,11 +225,11 @@ python -m ecommerce_ops_agent.cli trigger --force
 
 用户看到什么：CLI 显示 worker 启动，并按间隔触发检查。本地试用时建议加 `--max-cycles`，避免命令一直运行。
 
-系统内部做什么：`worker` 按 `worker.interval_seconds` 循环调用 `AgentWorker.trigger_once()`。每一轮仍然遵守同样的规则：已有等待审批 Run 时默认跳过，不重复生成建议。
+系统内部做什么：`worker` 按 `worker.interval_seconds` 循环调用 `AgentWorker.trigger_once()`。每一轮都会写 `WorkerJobRecord`，并先尝试获取 `WorkerLockRecord`。每一轮仍然遵守同样的规则：已有等待审批 Run 时默认跳过，不重复生成建议。
 
 涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/worker.py`、`ecommerce_ops_agent/config.py`。
 
-为什么这样设计：这是从“手动命令触发”走向“后台 Agent 自己产生待办”的最小版本。它还不是生产队列，也没有分布式锁。
+为什么这样设计：这是从“手动命令触发”走向“后台 Agent 自己产生待办”的最小版本。它已经有本地 job 记录和本地运行锁，但还不是生产队列，也不是跨多台机器的分布式锁。
 
 示例：
 
@@ -238,11 +238,27 @@ python -m ecommerce_ops_agent.cli worker --max-cycles 1
 python -m ecommerce_ops_agent.cli worker --interval-seconds 300
 ```
 
+## agent retry-job
+
+用户看到什么：CLI 输出新的 retry job 结果。如果重试成功，会看到新的 job_id 和对应 AgentRun；如果原 job 不是 failed，或者已经达到最大重试次数，会报错。
+
+系统内部做什么：`retry-job JOB_ID` 会调用 `AgentWorker.retry_failed_job(job_id)`。它先读取旧的 `WorkerJobRecord`，确认状态是 `failed`，再用 `trigger_type="retry"` 创建一条新的 worker job，并把 `retry_of_job_id` 指回旧 job。
+
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/worker.py`、`ecommerce_ops_agent/data/models.py`。
+
+为什么这样设计：生产级 Agent 不能只记录“失败了”。它至少要知道失败的是哪次后台任务、能不能重试、重试出来的新任务对应哪次旧失败。当前是本地最小版本，后续可以换成真正队列里的重试策略。
+
+示例：
+
+```powershell
+python -m ecommerce_ops_agent.cli retry-job JOB-FAILED
+```
+
 ## agent serve
 
 用户看到什么：CLI 显示 API server 启动地址，默认是 `http://127.0.0.1:8000`。
 
-系统内部做什么：`serve` 读取配置文件，创建 `create_api_app(db_path, trace_path)`，然后用 uvicorn 启动 FastAPI app。
+系统内部做什么：`serve` 读取配置文件，创建 `create_api_app(db_path, trace_path, api_token=config.security.api_token)`，然后用 uvicorn 启动 FastAPI app。如果配置了 `security.api_token` 或环境变量 `AGENT_API_TOKEN`，除 `/health` 外的 API 请求都必须带 `X-Agent-Token` 请求头。
 
 涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/api.py`。
 
@@ -254,6 +270,21 @@ python -m ecommerce_ops_agent.cli worker --interval-seconds 300
 python -m ecommerce_ops_agent.cli serve
 python -m ecommerce_ops_agent.cli serve --host 0.0.0.0 --port 9010
 ```
+
+如果设置了 token，API 调用要带：
+
+```text
+X-Agent-Token: 你的 token
+```
+
+执行审批、完成任务、取消任务时，还可以带：
+
+```text
+X-Agent-Actor: 操作者
+X-Request-ID: 请求编号
+```
+
+这两个字段会写到审计日志里，方便以后追问“是谁在什么时候批准或处理了这个任务”。
 
 ## agent tasks
 
@@ -269,9 +300,9 @@ python -m ecommerce_ops_agent.cli serve --host 0.0.0.0 --port 9010
 
 用户看到什么：CLI 输出任务已完成。
 
-系统内部做什么：`complete_task` 找到指定 OpsTask，把状态改成 `completed`，把 `actual_quantity` 和 `completion_note` 写回 `payload_json`，同时写入 `AgentDecision` 和 `task_completed` trace。
+系统内部做什么：`complete_task` 找到指定 OpsTask，把状态改成 `completed`，把 `actual_quantity` 和 `completion_note` 写回 `payload_json`，同时写入 `AgentDecision`、`AuditLogRecord` 和 `task_completed` trace。
 
-涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/data/models.py`、`ecommerce_ops_agent/observability/trace.py`。
+涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/data/models.py`、`ecommerce_ops_agent/observability/audit.py`、`ecommerce_ops_agent/observability/trace.py`。
 
 为什么这样设计：这是本地任务闭环，不代表系统自动向供应商采购，也不自动修改真实库存。
 
@@ -279,9 +310,9 @@ python -m ecommerce_ops_agent.cli serve --host 0.0.0.0 --port 9010
 
 用户看到什么：CLI 输出任务已取消。
 
-系统内部做什么：`cancel_task` 找到指定 OpsTask，把状态改成 `cancelled`，把 `cancel_reason` 写回 `payload_json`，同时写入 `AgentDecision` 和 `task_cancelled` trace。
+系统内部做什么：`cancel_task` 找到指定 OpsTask，把状态改成 `cancelled`，把 `cancel_reason` 写回 `payload_json`，同时写入 `AgentDecision`、`AuditLogRecord` 和 `task_cancelled` trace。
 
-涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/data/models.py`、`ecommerce_ops_agent/observability/trace.py`。
+涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/data/models.py`、`ecommerce_ops_agent/observability/audit.py`、`ecommerce_ops_agent/observability/trace.py`。
 
 为什么这样设计：取消也是一种人工处理结果，应该保留原因，方便以后复盘 Agent 的建议质量。
 
@@ -289,9 +320,9 @@ python -m ecommerce_ops_agent.cli serve --host 0.0.0.0 --port 9010
 
 用户看到什么：CLI 输出已拒绝指定 action，并显示拒绝原因。
 
-系统内部做什么：`reject_action` 不执行工具，但会把拒绝结果写入 `AgentDecision` 表，并写入 `action_rejected` trace。
+系统内部做什么：`reject_action` 不执行工具，但会把拒绝结果写入 `AgentDecision` 表，并写入 `AuditLogRecord` 和 `action_rejected` trace。
 
-涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/data/models.py`、`ecommerce_ops_agent/observability/trace.py`。
+涉及代码文件：`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/data/models.py`、`ecommerce_ops_agent/observability/audit.py`、`ecommerce_ops_agent/observability/trace.py`。
 
 为什么这样设计：拒绝也是一种运营决策。记录拒绝原因后，后续可以复盘哪些建议经常被用户否决。
 
@@ -359,10 +390,13 @@ API 是 Application Programming Interface（应用程序接口），这里指 Fa
 
 ```text
 GET  /health
+GET  /ready
 POST /agent/runs
 POST /agent/runs/trigger
 GET  /agent/runs/latest
 GET  /agent/inbox
+GET  /agent/worker/status
+POST /agent/worker/jobs/{job_id}/retry
 GET  /agent/runs/{run_id}
 GET  /agent/runs/{run_id}/events
 POST /agent/runs/{run_id}/approve
@@ -380,11 +414,20 @@ POST /agent/runs
 POST /agent/runs/trigger
   -> AgentWorker.trigger_once
 
+GET /ready
+  -> 检查数据库是否可访问
+
 GET /agent/runs/latest
   -> AgentRuntime.get_latest_run
 
 GET /agent/inbox
   -> get_agent_inbox
+
+GET /agent/worker/status
+  -> 读取最近一次 WorkerJobRecord
+
+POST /agent/worker/jobs/{job_id}/retry
+  -> AgentWorker.retry_failed_job
 
 GET /agent/runs/{run_id}
   -> AgentRuntime.get_run
@@ -393,18 +436,18 @@ GET /agent/runs/{run_id}/events
   -> AgentRuntime.get_events
 
 POST /agent/runs/{run_id}/approve
-  -> AgentRuntime.approve_run
+  -> AgentRuntime.approve_run，并写 AuditLogRecord
 
 GET /tasks
   -> list_tasks
 
 POST /tasks/{task_id}/complete
-  -> complete_task
+  -> complete_task，并写 AuditLogRecord
 
 POST /tasks/{task_id}/cancel
-  -> cancel_task
+  -> cancel_task，并写 AuditLogRecord
 ```
 
-涉及代码文件：`ecommerce_ops_agent/api.py`、`ecommerce_ops_agent/agent/runtime.py`、`ecommerce_ops_agent/app.py`。
+涉及代码文件：`ecommerce_ops_agent/api.py`、`ecommerce_ops_agent/agent/runtime.py`、`ecommerce_ops_agent/agent/worker.py`、`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/observability/audit.py`。
 
-当前注意点：API 已有启动命令和自动化测试，但还没有生产部署鉴权。
+当前注意点：API 已有启动命令、自动化测试、本地 token 鉴权和审计日志。它仍然不是完整生产权限体系：还没有用户登录、角色权限、限流、HTTPS 部署配置和数据库迁移。

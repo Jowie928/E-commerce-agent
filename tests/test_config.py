@@ -114,3 +114,20 @@ worker:
 
     assert config.worker.interval_seconds == 60
     assert config.worker.goal == "自动巡检库存风险"
+
+
+def test_load_agent_config_reads_security_token(tmp_path: Path, monkeypatch):
+    config_path = tmp_path / "agent.yaml"
+    local_config_path = tmp_path / "agent.local.yaml"
+    config_path.write_text(
+        """
+security:
+  api_token: config-token
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_API_TOKEN", "env-token")
+
+    config = load_agent_config(config_path=config_path, local_config_path=local_config_path)
+
+    assert config.security.api_token == "env-token"

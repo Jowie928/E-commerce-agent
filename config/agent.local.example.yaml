@@ -6,3 +6,6 @@ llm:
 worker:
   interval_seconds: 300
   goal: 检查库存并提出补货建议
+
+security:
+  api_token: ""

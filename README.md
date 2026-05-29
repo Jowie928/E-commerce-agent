@@ -1,6 +1,6 @@
 # E-commerce Ops Agent
 
-一个透明、可控、可评测的电商运营 Agent demo。当前版本聚焦库存和补货风险：生成 demo 数据，主动扫描库存风险，按销量、补货周期、安全库存、MOQ 和供应商库存计算补货建议，经过人工 approve 后写入任务记录，并支持查看、完成和取消本地任务。新版增加了 `AgentRuntime`、`AgentWorker` 和 `Inbox`，可以把一次目标执行记录成可暂停、可恢复的 Agent run（Agent 运行），也可以由后台工作器触发检查并汇总待处理事项。
+一个透明、可控、可评测的电商运营 Agent demo。当前版本聚焦库存和补货风险：生成 demo 数据，主动扫描库存风险，按销量、补货周期、安全库存、MOQ 和供应商库存计算补货建议，经过人工 approve 后写入任务记录，并支持查看、完成和取消本地任务。新版增加了 `AgentRuntime`、`AgentWorker`、`Inbox`、worker job 记录、运行锁、失败重试、API token 鉴权和审计日志，可以把一次目标执行记录成可暂停、可恢复的 Agent run（Agent 运行），也可以由后台工作器触发检查并汇总待处理事项。
 
 ## 项目定位
 
@@ -48,6 +48,7 @@ python -m ecommerce_ops_agent.cli inbox
 - `trigger`: 手动触发一次后台检查；如果已有待审批 AgentRun，默认跳过，避免重复建议。
 - `inbox`: 查看当前等待审批的 AgentRun 和 pending OpsTask。
 - `worker`: 启动后台工作器，按间隔自动触发检查；本地试用可传 `--max-cycles`。
+- `retry-job JOB_ID`: 重试一个失败的 worker job（后台任务运行记录）。
 - `tick`: 扫描库存风险，输出 alerts，并生成待审批 action proposals。
 - `explain SKU`: 解释指定 SKU 的库存风险证据和建议动作。
 - `ask QUESTION`: 用简单自然语言询问库存风险、SKU 解释、动作建议或运营报告。
@@ -80,13 +81,16 @@ seed -> trigger -> inbox -> approve-latest -> inbox
 
 ## API 路由
 
-API 是 Application Programming Interface（应用程序接口）。当前 `ecommerce_ops_agent/api.py` 提供 `create_api_app(db_path, trace_path)`，用于创建 FastAPI app：
+API 是 Application Programming Interface（应用程序接口）。当前 `ecommerce_ops_agent/api.py` 提供 `create_api_app(db_path, trace_path, api_token=None)`，用于创建 FastAPI app：
 
 - `GET /health`: 健康检查。
+- `GET /ready`: 就绪检查，会确认数据库可访问。
 - `POST /agent/runs`: 创建一次 AgentRun。
 - `POST /agent/runs/trigger`: 由 AgentWorker 触发一次后台检查。
 - `GET /agent/runs/latest`: 查看最近一次 AgentRun。
 - `GET /agent/inbox`: 查看等待审批 Run 和 pending 任务。
+- `GET /agent/worker/status`: 查看最近一次 worker job。
+- `POST /agent/worker/jobs/{job_id}/retry`: 重试一个失败的 worker job。
 - `GET /agent/runs/{run_id}`: 查看一次 AgentRun 的状态和步骤。
 - `GET /agent/runs/{run_id}/events`: 查看一次 AgentRun 的运行事件流。
 - `POST /agent/runs/{run_id}/approve`: 批准某个动作并恢复 AgentRun。
@@ -100,7 +104,20 @@ API 是 Application Programming Interface（应用程序接口）。当前 `ecom
 python -m ecommerce_ops_agent.cli serve
 ```
 
-当前 API 已有测试覆盖，但还没有生产部署鉴权。
+如果配置了 `security.api_token` 或环境变量 `AGENT_API_TOKEN`，除 `/health` 外的 API 请求需要带请求头：
+
+```text
+X-Agent-Token: 你的 token
+```
+
+审批和任务处理请求还可以带：
+
+```text
+X-Agent-Actor: 操作者
+X-Request-ID: 请求编号
+```
+
+这些信息会写入 `AuditLogRecord`（审计日志记录）。当前已经有本地 token 鉴权和审计日志，但还不是完整生产权限体系；直接开放公网前仍需要 HTTPS、用户身份、权限分级、限流和部署侧保护。
 
 ## 可选 LLM 配置
 

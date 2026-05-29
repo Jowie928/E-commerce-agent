@@ -123,3 +123,39 @@ class AgentDecision(SQLModel, table=True):
     outcome: str
     reason: str
     created_at: datetime = Field(default_factory=utc_now)
+
+
+class WorkerJobRecord(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    job_id: str = Field(index=True, unique=True)
+    trigger_type: str = Field(index=True)
+    status: str = Field(index=True)
+    run_id: str | None = Field(default=None, index=True)
+    skipped_reason: str | None = None
+    error_message: str | None = None
+    retry_count: int = 0
+    max_retries: int = 0
+    retry_of_job_id: str | None = Field(default=None, index=True)
+    started_at: datetime = Field(default_factory=utc_now)
+    finished_at: datetime | None = None
+
+
+class WorkerLockRecord(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    lock_name: str = Field(index=True, unique=True)
+    owner: str
+    acquired_at: datetime = Field(default_factory=utc_now)
+    expires_at: datetime
+
+
+class AuditLogRecord(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    event_id: str = Field(index=True, unique=True)
+    actor: str = Field(index=True)
+    source: str = Field(index=True)
+    action: str = Field(index=True)
+    target_ref: str = Field(index=True)
+    run_id: str | None = Field(default=None, index=True)
+    request_id: str | None = Field(default=None, index=True)
+    detail_json: str = "{}"
+    created_at: datetime = Field(default_factory=utc_now)

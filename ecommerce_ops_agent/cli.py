@@ -246,7 +246,12 @@ def approve_latest(
         run = runtime.get_run(run_id)
         if not run.action_ids:
             raise ValueError(f"运行 {run_id} 没有可审批动作。")
-        approved = runtime.approve_run(run_id=run_id, action_id=run.action_ids[0])
+        approved = runtime.approve_run(
+            run_id=run_id,
+            action_id=run.action_ids[0],
+            actor="local-user",
+            source="cli",
+        )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
     _print_run(approved)
@@ -265,7 +270,11 @@ def serve(
     config = _load_config(config_path, local_config_path)
     db_path = db_path or config.database.path
     trace_path = trace_path or config.trace.path
-    api_app = create_api_app(db_path=db_path, trace_path=trace_path)
+    api_app = create_api_app(
+        db_path=db_path,
+        trace_path=trace_path,
+        api_token=config.security.api_token,
+    )
     console.print(f"Serving API on http://{host}:{port}")
     _run_api_server(api_app, host=host, port=port)
 
@@ -328,6 +337,28 @@ def worker(
         sleep(interval_seconds)
 
 
+@app.command("retry-job")
+def retry_job(
+    job_id: str,
+    db_path: Path | None = None,
+    trace_path: Path | None = None,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    local_config_path: Path = DEFAULT_LOCAL_CONFIG_PATH,
+) -> None:
+    """重试一个 failed worker job，并创建新的 retry job 记录。"""
+    config = _load_config(config_path, local_config_path)
+    db_path = db_path or config.database.path
+    trace_path = trace_path or config.trace.path
+    try:
+        result = AgentWorker(db_path=db_path, trace_path=trace_path).retry_failed_job(
+            job_id,
+            goal=config.worker.goal,
+        )
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    _print_trigger_result(result)
+
+
 @app.command()
 def approve(
     action_id: str,
@@ -341,7 +372,13 @@ def approve(
     db_path = db_path or config.database.path
     trace_path = trace_path or config.trace.path
     # approve 是当前 CLI 里唯一会触发补货任务写入的命令。
-    result = approve_action(db_path=db_path, trace_path=trace_path, action_id=action_id)
+    result = approve_action(
+        db_path=db_path,
+        trace_path=trace_path,
+        action_id=action_id,
+        actor="local-user",
+        source="cli",
+    )
     console.print(result.message)
 
 
@@ -363,6 +400,8 @@ def reject(
         trace_path=trace_path,
         action_id=action_id,
         reason=reason,
+        actor="local-user",
+        source="cli",
     )
     console.print(result.message)
 
@@ -418,6 +457,8 @@ def complete(
             task_id=task_id,
             actual_quantity=actual_quantity,
             note=note,
+            actor="local-user",
+            source="cli",
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -443,6 +484,8 @@ def cancel(
             trace_path=trace_path,
             task_id=task_id,
             reason=reason,
+            actor="local-user",
+            source="cli",
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
@@ -501,6 +544,8 @@ def run_approve(
         run = AgentRuntime(db_path=db_path, trace_path=trace_path).approve_run(
             run_id=run_id,
             action_id=action_id,
+            actor="local-user",
+            source="cli",
         )
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc

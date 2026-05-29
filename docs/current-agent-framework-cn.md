@@ -141,6 +141,9 @@ seed（生成假数据）
 | events | 事件命令 | 默认查看最近一次 AgentRun 的运行事件流 |
 | Runtime events | 运行事件流 | 把步骤记录转换成更像运行日志的事件列表 |
 | AgentWorker | Agent 后台工作器 | 手动或按间隔触发 AgentRun，默认不重复创建等待审批 Run |
+| WorkerJobRecord | worker job 记录/后台任务运行记录 | 保存每次后台触发的 job_id、状态、失败原因、重试关系 |
+| WorkerLockRecord | worker lock/后台运行锁 | 避免同一个本地数据库里两个 worker 同时触发 |
+| retry-job | 重试失败后台任务 | 针对 failed worker job 创建新的 retry job |
 | Inbox | 待处理中心 | 汇总等待审批的 AgentRun 和 pending 任务 |
 | trigger | 触发命令 | 手动触发一次后台检查 |
 | worker | 后台循环命令 | 按间隔自动触发检查，本地试用可加 `--max-cycles` |
@@ -154,6 +157,10 @@ seed（生成假数据）
 | AgentDecision | Agent 决策记录 | 记录用户拒绝等人工决策 |
 | API | 外部接口 | 当前用 FastAPI 暴露 AgentRun 和任务接口 |
 | FastAPI | Python Web API 框架 | 用来创建 HTTP 路由 |
+| API token | API 访问令牌 | 配置后请求要带 `X-Agent-Token` |
+| actor | 操作者 | API/CLI 里记录是谁批准、拒绝、完成或取消 |
+| request_id | 请求编号 | 外部系统传入的请求追踪编号 |
+| AuditLogRecord | 审计日志记录 | 保存 actor、source、action、target_ref 和 request_id |
 | LLM | 大语言模型 | 可选文本增强层，不负责决策和执行 |
 | OpenAIResponsesClient | OpenAI Responses API 客户端 | 可选调用 LLM 润色文本 |
 | Prompt | 提示词 | 告诉 LLM 只能基于结构化证据改写文字 |
@@ -179,8 +186,11 @@ CLI（命令行入口） / API（外部接口）
   |
   +--> AgentWorker（后台工作器：trigger/worker/API trigger 使用）
   |      |
+  |      +--> WorkerJobRecord（后台任务运行记录：记录 started/completed/skipped/failed）
+  |      +--> WorkerLockRecord（运行锁：避免同一时间重复触发）
   |      +--> Inbox（待处理中心：检查是否已有等待审批 Run）
   |      +--> AgentRuntime（真正创建 AgentRun）
+  |      +--> retry-job（失败 job 可手动重试）
   |
   +--> App Workflow（应用工作流：tick/explain/ask/report/approve 使用）
          |
@@ -191,6 +201,7 @@ CLI（命令行入口） / API（外部接口）
          +--> Explainer（解释器：把证据组织成人能看懂的话）
          +--> Guardrail（安全护栏：判断动作是否允许、是否需要审批）
          +--> ToolRegistry（工具注册表：只执行白名单里的工具）
+         +--> AuditLogRecord（审计日志：记录人工写操作）
          +--> MemoryStore（业务记忆读取器：读取 SKU 备注、策略背景）
          +--> LLM Client（大语言模型客户端：可选润色文字，不做决策）
          +--> TraceLogger（运行记录器：写入 JSONL 运行日志）
@@ -221,6 +232,7 @@ CLI（命令行入口） / API（外部接口）
 | ToolRegistry | 工具注册表 | `ecommerce_ops_agent/tools/registry.py` |
 | Tool | 具体执行工具 | `ecommerce_ops_agent/tools/ops_tasks.py` |
 | TraceLogger | 运行记录器 | `ecommerce_ops_agent/observability/trace.py` |
+| Audit Logger | 审计日志写入器 | `ecommerce_ops_agent/observability/audit.py` |
 | Metrics | 运行摘要统计 | `ecommerce_ops_agent/observability/metrics.py` |
 | EvalRunner | 自动评测器 | `ecommerce_ops_agent/evals/runner.py` |
 | MemoryStore | 业务记忆读取器 | `ecommerce_ops_agent/memory/store.py` |
@@ -831,8 +843,9 @@ AgentRuntime / app.py 任务函数
 ```text
 API 已有代码和测试。
 现在已经可以用 serve 命令启动本地 API server。
-但还没有生产部署配置和鉴权。
-所以它现在适合本地开发、测试和后续接前端，不适合直接暴露到公网。
+现在已有本地 API token 鉴权、ready 检查和审计日志字段。
+但还没有完整用户登录、角色权限、限流、HTTPS 部署配置和数据库迁移。
+所以它现在适合本地开发、测试和后续接前端，不适合直接裸露到公网。
 ```
 
 启动方式：
@@ -852,7 +865,7 @@ http://127.0.0.1:8000
 当前没有复杂调度框架。
 
 也就是说，没有 LangGraph（大型 Agent 编排框架）、没有生产级后台队列、没有分布式定时器。
-当前只有一个本地 `worker` 命令，可以按间隔触发检查。
+当前有一个本地 `worker` 命令，可以按间隔触发检查；同时有 `WorkerJobRecord` 记录每次后台触发，有 `WorkerLockRecord` 避免本地并发触发，还有 `retry-job` 让失败 job 可以被手动重试。
 
 当前调度方式分两条：
 
@@ -878,16 +891,20 @@ http://127.0.0.1:8000
 
 后台 AgentWorker：
 你输入 trigger 或启动 worker
-  -> AgentWorker 先看 Inbox
+  -> AgentWorker 先写 WorkerJobRecord
+  -> AgentWorker 抢 WorkerLockRecord
+  -> 如果锁已存在，就跳过，避免并发触发
   -> 如果已有 waiting_for_approval 的 Run，就跳过，避免重复建议
   -> 如果没有等待审批 Run，就调用 AgentRuntime.start_run
   -> 新 Run 进入 waiting_for_approval 或 completed
+  -> job 最后记录为 completed/skipped/failed
 
 API 服务：
 你输入 serve
   -> CLI 调用 create_api_app
   -> uvicorn 启动 FastAPI server
-  -> 前端或其他服务可以调用 /agent/runs、/events、/approve、/tasks
+  -> 如果配置了 API token，请求要带 X-Agent-Token
+  -> 前端或其他服务可以调用 /ready、/agent/runs、/events、/approve、/tasks、/agent/worker/status
 ```
 
 对应关系：
@@ -901,6 +918,7 @@ API 服务：
 | `trigger` | `AgentWorker.trigger_once` | 手动触发一次后台检查 |
 | `inbox` | `get_agent_inbox` | 查看等待审批 Run 和 pending 任务 |
 | `worker` | `AgentWorker.trigger_once` 循环 | 按间隔自动触发检查 |
+| `retry-job JOB_ID` | `AgentWorker.retry_failed_job` | 重试一个 failed worker job |
 | `approve-latest` | `AgentRuntime.approve_run` | 批准最近一次待审批动作 |
 | `serve` | `create_api_app` + `uvicorn.run` | 启动本地 API server |
 | `tick` | `run_tick` | 巡检库存 |
@@ -923,20 +941,21 @@ API 服务：
 | `demo` | 会 | 如果没数据就写 demo 数据，并写 AgentRunRecord 和 AgentRunStepRecord |
 | `status` | 不会 | 只读取最近一次或指定 AgentRun |
 | `events` | 不会 | 只读取 AgentRunStepRecord 并转成事件流 |
-| `trigger` | 会 | 如果没有等待审批 Run，会写 AgentRunRecord 和 AgentRunStepRecord |
+| `trigger` | 会 | 写 WorkerJobRecord；拿到锁且没有等待审批 Run 时，会写 AgentRunRecord 和 AgentRunStepRecord |
 | `inbox` | 不会 | 只读取等待审批 Run 和 pending 任务 |
-| `worker` | 会 | 每轮可能写 AgentRunRecord 和 AgentRunStepRecord |
-| `approve-latest` | 会 | 更新最近一次 waiting AgentRun，并创建 OpsTask |
-| `serve` | 不会主动写业务数据 | 只是启动 API server；收到创建 Run 或审批请求时才会写 |
+| `worker` | 会 | 每轮写 WorkerJobRecord；可能写 AgentRunRecord 和 AgentRunStepRecord |
+| `retry-job` | 会 | 为 failed worker job 写一条新的 retry WorkerJobRecord，可能创建 AgentRun |
+| `approve-latest` | 会 | 更新最近一次 waiting AgentRun，创建 OpsTask，并写 AuditLogRecord |
+| `serve` | 不会主动写业务数据 | 只是启动 API server；收到创建 Run、审批、重试或任务处理请求时才会写 |
 | `tick` | 不会写业务任务 | 只写 trace（运行记录） |
 | `explain` | 不会写业务任务 | 只写 trace（运行记录） |
 | `run-goal` | 会 | 写 AgentRunRecord 和 AgentRunStepRecord，不创建 OpsTask |
 | `run-status` | 不会 | 只读取 AgentRunRecord 和 AgentRunStepRecord |
-| `run-approve` | 会 | 更新 AgentRun，写 AgentRunStepRecord，并创建 OpsTask |
-| `approve` | 会 | 写 OpsTask（运营补货任务） |
+| `run-approve` | 会 | 更新 AgentRun，写 AgentRunStepRecord，创建 OpsTask，并写 AuditLogRecord |
+| `approve` | 会 | 写 OpsTask（运营补货任务），并写 AuditLogRecord |
 | `tasks` | 不会 | 只读取 OpsTask |
-| `complete` | 会 | 更新 OpsTask 状态，写 AgentDecision 和 trace |
-| `cancel` | 会 | 更新 OpsTask 状态，写 AgentDecision 和 trace |
+| `complete` | 会 | 更新 OpsTask 状态，写 AgentDecision、AuditLogRecord 和 trace |
+| `cancel` | 会 | 更新 OpsTask 状态，写 AgentDecision、AuditLogRecord 和 trace |
 | `eval` | 会写临时目录 | 写临时数据库和 trace，用于测试 |
 | `trace-summary` | 不会 | 只读取 trace |
 
@@ -951,10 +970,14 @@ Explainer（解释器）只能解释
 Guardrail（安全护栏）会要求审批
 AgentRuntime（运行时）会在需要审批时暂停
 AgentWorker（后台工作器）发现已有等待审批 Run 时默认跳过，避免重复建议
+WorkerLockRecord（运行锁）避免本地并发触发
+WorkerJobRecord（后台任务记录）保留 completed/skipped/failed 结果
 AgentRunStatus（运行状态机）会防止非法跳步和重复执行
 ToolRegistry（工具注册表）只允许执行白名单工具
 approve/run-approve（批准）才会真正写入任务
 complete/cancel 只处理本地任务状态，不调用真实采购系统
+AuditLogRecord（审计日志）记录是谁从哪里做了写操作
+API token（接口访问令牌）保护除 /health 外的 API 路由
 ```
 
 所以当前 Agent 不能自己采购，不能自己退款，也不能直接改真实业务系统。
@@ -1054,7 +1077,7 @@ serve：如何把当前能力暴露成本地 API
   重点看 AgentRunStatus、start_run、get_run、get_events、approve_run，理解一次 AgentRun 怎么暂停和恢复。
 
 第 3 步：ecommerce_ops_agent/agent/worker.py
-  重点看 trigger_once，理解后台触发为什么不会重复创建等待审批 Run。
+  重点看 trigger_once、retry_failed_job，理解后台触发、job 记录、运行锁和失败重试。
 
 第 4 步：ecommerce_ops_agent/agent/inbox.py
   重点看 get_agent_inbox，理解待处理中心怎么汇总 Run 和任务。

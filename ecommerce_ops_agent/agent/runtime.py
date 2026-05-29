@@ -12,6 +12,7 @@ from ecommerce_ops_agent.data.models import AgentRunRecord, AgentRunStepRecord, 
 from ecommerce_ops_agent.detectors.inventory_risk import InventoryRiskDetector
 from ecommerce_ops_agent.gateway.data_gateway import DataGateway
 from ecommerce_ops_agent.guardrails.policy import GuardrailPolicy
+from ecommerce_ops_agent.observability.audit import record_audit_event
 from ecommerce_ops_agent.observability.trace import TraceLogger
 from ecommerce_ops_agent.tools.registry import ToolRegistry
 
@@ -158,7 +159,14 @@ class AgentRuntime:
         )
         return self.get_run(run_id)
 
-    def approve_run(self, run_id: str, action_id: str) -> AgentRunView:
+    def approve_run(
+        self,
+        run_id: str,
+        action_id: str,
+        actor: str = "system",
+        source: str = "runtime",
+        request_id: str | None = None,
+    ) -> AgentRunView:
         run = self._load_run_record(run_id)
         if run.status != AgentRunStatus.WAITING_FOR_APPROVAL:
             raise ValueError(f"运行 {run_id} 当前状态不是 waiting_for_approval")
@@ -205,6 +213,16 @@ class AgentRuntime:
                 "action_id": action_id,
                 "success": tool_result.success,
             },
+        )
+        record_audit_event(
+            self.db_path,
+            actor=actor,
+            source=source,
+            action="approve_run",
+            target_ref=action_id,
+            run_id=run_id,
+            request_id=request_id,
+            detail={"success": tool_result.success, "message": tool_result.message},
         )
         return self.get_run(run_id)
 

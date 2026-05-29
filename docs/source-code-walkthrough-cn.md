@@ -32,6 +32,9 @@ seed 初始化数据
   -> OpsTask 写入补货任务
   -> serve 启动本地 API 服务，给前端或其他服务调用
   -> worker 可以按间隔循环触发检查
+  -> worker 每次触发会写 WorkerJobRecord，并用 WorkerLockRecord 防并发
+  -> retry-job 可以重试 failed worker job
+  -> approve/complete/cancel/reject 会写 AuditLogRecord 审计日志
 ```
 
 第二条是传统命令链路：
@@ -75,6 +78,9 @@ status_history = 状态历史，记录 created、running、waiting_for_approval 
 events = 事件命令，查看一次 AgentRun 的运行事件流
 Runtime events = 运行事件流，把步骤记录转换成更像日志的事件列表
 AgentWorker = Agent 后台工作器，负责触发 AgentRuntime
+WorkerJobRecord = worker job 记录，保存后台触发的状态、失败原因和重试关系
+WorkerLockRecord = worker lock，后台运行锁，避免本地并发触发
+retry-job = 重试命令，针对 failed worker job 创建新的 retry job
 Inbox = 待处理中心，汇总等待审批 Run 和 pending 任务
 trigger = 触发命令，手动让 AgentWorker 检查一次
 worker = 后台循环命令，按间隔自动触发检查
@@ -85,6 +91,10 @@ serve = 服务启动命令，启动本地 FastAPI API server
 approve-latest = 批准最近动作，默认批准最近一次待审批动作
 API = Application Programming Interface，应用程序接口，给前端或其他服务调用
 FastAPI = Python Web API 框架，用来定义 HTTP 路由
+API token = API 访问令牌，配置后请求要带 X-Agent-Token
+actor = 操作者，记录是谁做了审批或任务处理
+request_id = 请求编号，用来串起外部系统的一次请求
+AuditLogRecord = 审计日志记录，保存 actor、source、action、target_ref、request_id
 pending = 待处理，任务已经创建，但还没有完成或取消
 completed = 已完成，用户标记任务已经处理
 cancelled = 已取消，用户标记任务不再处理
@@ -106,8 +116,8 @@ eval = evaluation，评测，用固定样例检查 Agent 是否按预期工作
 1. 第 1 节 config.py：配置怎么加载
 2. 第 2 节 cli.py：命令从哪里进来
 3. 第 13 节 runtime.py：AgentRun 怎么创建、暂停、恢复、输出事件
-4. 第 14 节 api.py：API 怎么调用 AgentRuntime，serve 怎么启动服务
-5. 第 15 节 worker.py / inbox.py：后台触发和待处理中心怎么工作
+4. 第 14 节 api.py：API 怎么调用 AgentRuntime，serve 怎么启动服务，token 和审计字段怎么传
+5. 第 15 节 worker.py / inbox.py：后台触发、job 记录、运行锁、失败重试和待处理中心怎么工作
 6. 第 3 节 app.py：传统命令的主调度怎么串起来
 7. 第 4 节 schemas.py：Agent 内部传递的数据对象
 8. 第 5 节 data_gateway.py：数据库数据怎么整理成上下文
@@ -140,7 +150,7 @@ ecommerce_ops_agent/config.py
 
 ```text
 config/agent.yaml = 默认配置，可以提交到 git
-config/agent.local.yaml = 本机私密配置，已被 .gitignore 忽略，可以放 API key
+config/agent.local.yaml = 本机私密配置，已被 .gitignore 忽略，可以放 API key 和 API token
 ```
 
 ### 配置优先级
@@ -168,13 +178,14 @@ class AgentConfig:
     memory: MemorySettings
     llm: LLMSettings
     worker: WorkerSettings
+    security: SecuritySettings
 ```
 
 意思是：
 
 ```text
 AgentConfig 是总配置对象。
-它把数据库、trace、memory、LLM 配置都放在一起。
+它把数据库、trace、memory、LLM、worker 和安全配置都放在一起。
 ```
 
 字段含义：
@@ -190,6 +201,7 @@ llm.base_url = OpenAI API 地址
 llm.timeout_seconds = 请求超时时间
 worker.interval_seconds = 后台工作器检查间隔秒数
 worker.goal = 后台工作器默认触发目标
+security.api_token = API 本地访问令牌，配置后请求要带 X-Agent-Token
 ```
 
 ### `load_agent_config`
@@ -207,7 +219,7 @@ load_agent_config(config_path, local_config_path)
 最后返回一个 AgentConfig。
 ```
 
-为什么 API key 可以放 `agent.local.yaml`？
+为什么 API key 和 API token 可以放 `agent.local.yaml`？
 
 ```text
 因为 config/agent.local.yaml 已经写进 .gitignore。
@@ -218,7 +230,7 @@ load_agent_config(config_path, local_config_path)
 
 ```text
 config.py = Agent 的配置入口。
-它让你不用每次命令都写 db_path、trace_path、memory_dir、LLM model 和 API key。
+它让你不用每次命令都写 db_path、trace_path、memory_dir、LLM model、API key 和 API token。
 ```
 
 ---
@@ -231,7 +243,7 @@ config.py = Agent 的配置入口。
 ecommerce_ops_agent/cli.py
 ```
 
-CLI 是 Command Line Interface（命令行界面）。你在终端里输入的 `demo`、`status`、`events`、`trigger`、`inbox`、`worker`、`approve-latest`、`serve`、`seed`、`tick`、`explain`、`approve`、`tasks`、`complete`、`cancel`，都会先进入这个文件。
+CLI 是 Command Line Interface（命令行界面）。你在终端里输入的 `demo`、`status`、`events`、`trigger`、`inbox`、`worker`、`retry-job`、`approve-latest`、`serve`、`seed`、`tick`、`explain`、`approve`、`tasks`、`complete`、`cancel`，都会先进入这个文件。
 
 一句话理解：
 
@@ -265,6 +277,7 @@ events
 trigger
 inbox
 worker
+retry-job
 approve-latest
 serve
 tick
@@ -494,7 +507,11 @@ approved = runtime.approve_run(run_id=run_id, action_id=run.action_ids[0])
 #### `serve`
 
 ```python
-api_app = create_api_app(db_path=db_path, trace_path=trace_path)
+api_app = create_api_app(
+    db_path=db_path,
+    trace_path=trace_path,
+    api_token=config.security.api_token,
+)
 _run_api_server(api_app, host=host, port=port)
 ```
 
@@ -4042,7 +4059,7 @@ ecommerce_ops_agent/api.py
 入口是：
 
 ```python
-def create_api_app(db_path: Path, trace_path: Path) -> FastAPI:
+def create_api_app(db_path: Path, trace_path: Path, api_token: str | None = None) -> FastAPI:
 ```
 
 意思是：
@@ -4050,6 +4067,7 @@ def create_api_app(db_path: Path, trace_path: Path) -> FastAPI:
 ```text
 给我数据库路径 db_path。
 给我 trace 路径 trace_path。
+如果传了 api_token，就启用本地 API token 鉴权。
 我返回一个 FastAPI app。
 ```
 
@@ -4060,6 +4078,33 @@ def create_api_app(db_path: Path, trace_path: Path) -> FastAPI:
 以后服务启动时可以传正式数据库路径。
 这比把路径写死在全局变量里更容易测试。
 ```
+
+### `require_auth`：API token 检查
+
+```python
+def require_auth(x_agent_token: str | None = Header(default=None, alias="X-Agent-Token")) -> None:
+    if api_token and x_agent_token != api_token:
+        raise HTTPException(status_code=401, detail="Invalid or missing API token")
+```
+
+意思是：
+
+```text
+如果 create_api_app 没有传 api_token，就不检查 token。
+如果传了 api_token，请求头必须带 X-Agent-Token。
+请求头里的值必须和 api_token 一样。
+不一样就返回 401。
+```
+
+这里的变量：
+
+```text
+api_token = Agent 服务端配置的访问令牌
+x_agent_token = HTTP 请求头 X-Agent-Token 传进来的值
+401 = 未授权
+```
+
+注意：`/health` 不走这个检查，方便部署环境做最基础的存活检查。`/ready` 和其他业务接口会走这个检查。
 
 ### 请求对象
 
@@ -4081,6 +4126,8 @@ class ApproveRunRequest(BaseModel):
 POST /agent/runs 需要 JSON 里有 goal。
 POST /agent/runs/trigger 可以不传 JSON；传的话可以覆盖 goal 或 force。
 POST /agent/runs/{run_id}/approve 需要 JSON 里有 action_id。
+POST /tasks/{task_id}/complete 需要 JSON 里有 actual_quantity 和 note。
+POST /tasks/{task_id}/cancel 需要 JSON 里有 reason。
 ```
 
 例如：
@@ -4094,6 +4141,28 @@ POST /agent/runs/{run_id}/approve 需要 JSON 里有 action_id。
 ```json
 {"action_id": "ACT-RESTOCK-SKU-A"}
 ```
+
+### `/ready`：就绪检查
+
+```python
+@app.get("/ready")
+def ready(_auth: None = Depends(require_auth)) -> dict:
+    with get_session(db_path) as session:
+        session.exec(select(WorkerJobRecord)).first()
+    return {"status": "ready", "database": "ok", "config": "ok"}
+```
+
+意思是：
+
+```text
+ready 不只是说程序活着。
+它会尝试访问数据库。
+如果数据库访问失败，就返回 503。
+```
+
+这里的 `_auth` 没有在函数体里使用。
+它的作用是让 FastAPI 先执行 `require_auth`。
+所以配置了 api_token 后，调用 `/ready` 也要带 `X-Agent-Token`。
 
 ### `/agent/runs`：创建一次运行
 
@@ -4167,6 +4236,54 @@ def get_inbox() -> dict:
 返回等待审批的 AgentRun 和 pending 任务。
 ```
 
+### `/agent/worker/status`：查看最近一次后台任务
+
+```python
+@app.get("/agent/worker/status")
+def get_worker_status(_auth: None = Depends(require_auth)) -> dict:
+    jobs = session.exec(select(WorkerJobRecord)).all()
+    latest_job = max(jobs, key=lambda job: (job.started_at, job.id or 0)) if jobs else None
+    return {"latest_job": _job_to_dict(latest_job) if latest_job is not None else None}
+```
+
+意思是：
+
+```text
+读取所有 WorkerJobRecord。
+找到 started_at 最新的一条。
+返回最近一次后台触发的状态。
+```
+
+`latest_job` 里会看到：
+
+```text
+job_id = 后台任务 ID
+trigger_type = manual / retry
+status = started / completed / skipped / failed
+run_id = 这次 job 创建出来的 AgentRun ID
+skipped_reason = 为什么跳过
+error_message = 为什么失败
+retry_count = 当前是第几次重试
+retry_of_job_id = 如果这是 retry job，它重试的是哪条旧 job
+```
+
+### `/agent/worker/jobs/{job_id}/retry`：重试失败后台任务
+
+```python
+@app.post("/agent/worker/jobs/{job_id}/retry")
+def retry_worker_job(job_id: str, _auth: None = Depends(require_auth)) -> dict:
+    return AgentWorker(db_path=db_path, trace_path=trace_path).retry_failed_job(job_id).model_dump()
+```
+
+意思是：
+
+```text
+从 URL 里拿到 job_id。
+调用 AgentWorker.retry_failed_job。
+如果旧 job 是 failed，就创建新的 retry job。
+如果旧 job 不是 failed，就返回错误。
+```
+
 ### `/agent/runs/{run_id}`：查看运行
 
 ```python
@@ -4225,10 +4342,18 @@ def get_run_events(run_id: str) -> dict:
 
 ```python
 @app.post("/agent/runs/{run_id}/approve")
-def approve_run(run_id: str, request: ApproveRunRequest) -> dict:
+def approve_run(
+    run_id: str,
+    request: ApproveRunRequest,
+    x_agent_actor: str = Header(default="api", alias="X-Agent-Actor"),
+    x_request_id: str | None = Header(default=None, alias="X-Request-ID"),
+) -> dict:
     return AgentRuntime(db_path=db_path, trace_path=trace_path).approve_run(
         run_id=run_id,
         action_id=request.action_id,
+        actor=x_agent_actor,
+        source="api",
+        request_id=x_request_id,
     ).model_dump()
 ```
 
@@ -4237,8 +4362,19 @@ def approve_run(run_id: str, request: ApproveRunRequest) -> dict:
 ```text
 根据 URL 里的 run_id。
 根据请求 JSON 里的 action_id。
+从请求头里读取 X-Agent-Actor 和 X-Request-ID。
 调用 AgentRuntime.approve_run。
 审批后恢复执行工具。
+同时写 AuditLogRecord。
+```
+
+这里的变量：
+
+```text
+x_agent_actor = 操作者，例如 alice
+x_request_id = 请求编号，例如 REQ-1
+source = 来源，这里固定为 api
+AuditLogRecord = 审计日志记录，以后可以追踪是谁批准了什么
 ```
 
 这和 CLI 的 `run-approve` 是同一件事。
@@ -4274,6 +4410,8 @@ def cancel(task_id: str, request: CancelTaskRequest) -> dict:
     return cancel_task(...).model_dump()
 ```
 
+这两个接口也会把 `X-Agent-Actor` 和 `X-Request-ID` 传给 app.py，写入 `AuditLogRecord`。
+
 一句话总结 `api.py`：
 
 ```text
@@ -4291,7 +4429,11 @@ api.py = 把 CLI 能做的 AgentRun 和任务处理能力，
 真正启动服务的是 CLI 里的 `serve`：
 
 ```python
-api_app = create_api_app(db_path=db_path, trace_path=trace_path)
+api_app = create_api_app(
+    db_path=db_path,
+    trace_path=trace_path,
+    api_token=config.security.api_token,
+)
 _run_api_server(api_app, host=host, port=port)
 ```
 
@@ -4300,6 +4442,7 @@ _run_api_server(api_app, host=host, port=port)
 ```text
 create_api_app = 组装 API 路由
 _run_api_server = 用 uvicorn 把 API 跑起来
+api_token = 从 config.security.api_token 读取；如果有值，就要求 X-Agent-Token
 ```
 
 你实际运行：
@@ -4317,8 +4460,10 @@ http://127.0.0.1:8000
 注意：
 
 ```text
-当前 API 没有鉴权。
-它适合本地开发和前端联调，不适合直接开放到公网。
+当前 API 有本地 token 鉴权。
+它适合本地开发、测试和前端联调。
+但它还没有完整登录、角色权限、限流和 HTTPS 部署配置。
+所以仍然不适合直接裸露到公网。
 ```
 
 ---
@@ -4335,45 +4480,127 @@ ecommerce_ops_agent/agent/inbox.py
 这两个文件可以理解成：
 
 ```text
-worker.py = 让 Agent 可以被后台触发
+worker.py = 让 Agent 可以被后台触发，并记录每次后台触发是否成功
 inbox.py = 告诉你现在有哪些事情需要人处理
 ```
 
 ### `AgentWorker.trigger_once`
 
+这段代码可以理解成：
+
+```text
+AgentWorker 不负责判断库存风险。
+它负责“什么时候触发一次 AgentRuntime”。
+同时它会记录这次触发的 job，防止并发触发，并在跳过或失败时留下原因。
+```
+
+整体流程：
+
+```text
+1. 生成一个 job_id
+2. 写入 WorkerJobRecord，状态先记为 started
+3. 尝试获取 WorkerLockRecord 运行锁
+4. 如果拿不到锁，就把 job 标记为 skipped
+5. 如果拿到锁，就查看 Inbox
+6. 如果已有等待审批 Run 且没有 force，就把 job 标记为 skipped
+7. 如果可以触发，就调用 AgentRuntime.start_run
+8. 触发成功后，把 job 标记为 completed
+9. 如果中途报错，把 job 标记为 failed
+10. finally 里释放运行锁
+```
+
+入口大概是：
+
 ```python
-def trigger_once(self, goal: str = DEFAULT_WORKER_GOAL, force: bool = False):
-    inbox = get_agent_inbox(self.db_path)
-    existing_waiting_run_ids = [run.run_id for run in inbox.waiting_runs]
+def trigger_once(
+    self,
+    goal: str = DEFAULT_WORKER_GOAL,
+    force: bool = False,
+    trigger_type: str = "manual",
+    max_retries: int = 0,
+    retry_count: int = 0,
+    retry_of_job_id: str | None = None,
+    lock_ttl_seconds: int = 300,
+) -> WorkerTriggerResult:
 ```
 
 意思是：
 
 ```text
-触发检查前，先看待处理中心。
-如果已经有 Run 在等待审批，就先拿到这些 run_id。
+goal = 本次后台触发要交给 AgentRuntime 的目标
+force = 是否强制触发；true 时即使已有等待审批 Run 也继续触发
+trigger_type = 触发类型，manual 是普通触发，retry 是失败后重试
+max_retries = 最多允许重试几次
+retry_count = 当前是第几次重试
+retry_of_job_id = 如果这是 retry job，它重试的是哪条旧 job
+lock_ttl_seconds = 运行锁有效时间，防止异常退出后锁永远不释放
 ```
 
-后面：
+第 48-56 行：先写 job 记录
 
 ```python
+job_id = f"JOB-{uuid4().hex[:12].upper()}"
+self._save_job(
+    job_id=job_id,
+    trigger_type=trigger_type,
+    status="started",
+    max_retries=max_retries,
+    retry_count=retry_count,
+    retry_of_job_id=retry_of_job_id,
+)
+```
+
+意思是：
+
+```text
+每次后台触发一开始就先落库。
+哪怕后面失败，也能查到这次 job。
+
+job_id = 这次后台任务编号
+status = started，表示刚开始
+```
+
+第 57-68 行：抢运行锁
+
+```python
+owner = job_id
+if not self._acquire_lock(owner=owner, ttl_seconds=lock_ttl_seconds):
+    reason = "已有 worker 运行锁，跳过本次后台触发。"
+    self._finish_job(job_id=job_id, status="skipped", skipped_reason=reason)
+    return WorkerTriggerResult(triggered=False, skipped=True, reason=reason)
+```
+
+意思是：
+
+```text
+运行锁就是“现在是不是已经有 worker 在跑”。
+如果锁还没过期，就说明本轮不要再跑。
+于是把 job 状态改成 skipped。
+```
+
+这里的 `owner` 用 job_id。
+意思是：这把锁属于当前这次 job。
+释放锁时也会用 owner 校验，避免误删别人的锁。
+
+第 70-90 行：看待处理中心，避免重复建议
+
+```python
+inbox = get_agent_inbox(self.db_path)
+existing_waiting_run_ids = [run.run_id for run in inbox.waiting_runs]
 if existing_waiting_run_ids and not force:
+    reason = "已有等待审批的 AgentRun，跳过本次后台触发。"
+    self._finish_job(job_id=job_id, status="skipped", skipped_reason=reason)
     return WorkerTriggerResult(
         triggered=False,
         skipped=True,
-        reason="已有等待审批的 AgentRun，跳过本次后台触发。",
+        reason=reason,
         existing_waiting_run_ids=existing_waiting_run_ids,
+        job_id=job_id,
+        lock_acquired=True,
     )
 ```
 
 意思是：
-
-```text
-如果已经有等待审批 Run，并且你没有 force（强制触发），
-后台工作器就不再创建新的 Run。
-```
-
-为什么要这样？
 
 ```text
 因为后台 Agent 如果每 5 分钟都发现同一个库存风险，
@@ -4381,10 +4608,24 @@ if existing_waiting_run_ids and not force:
 它应该等你先处理当前待审批事项。
 ```
 
-如果没有等待审批 Run：
+所以：
+
+```text
+有等待审批 Run + 没有 force = 跳过
+没有等待审批 Run = 可以创建新的 AgentRun
+```
+
+第 92-109 行：真正触发 AgentRuntime
 
 ```python
 run = self.runtime.start_run(goal=goal)
+self._finish_job(job_id=job_id, status="completed", run_id=run.run_id)
+return WorkerTriggerResult(
+    triggered=True,
+    run=run,
+    job_id=job_id,
+    lock_acquired=True,
+)
 ```
 
 意思是：
@@ -4394,11 +4635,69 @@ run = self.runtime.start_run(goal=goal)
 AgentWorker 只是负责触发，不负责判断风险、不负责执行工具。
 ```
 
+第 110-118 行：失败记录和释放锁
+
+```python
+except Exception as exc:
+    self._finish_job(job_id=job_id, status="failed", error_message=str(exc))
+    raise
+finally:
+    self._release_lock(owner=owner)
+```
+
+意思是：
+
+```text
+如果运行过程中报错，job 会被标记为 failed。
+finally 不管成功、跳过还是失败都会执行。
+所以锁会被释放。
+```
+
+### `AgentWorker.retry_failed_job`
+
+```python
+def retry_failed_job(self, job_id: str, goal: str = DEFAULT_WORKER_GOAL, force: bool = True):
+    failed_job = session.exec(
+        select(WorkerJobRecord).where(WorkerJobRecord.job_id == job_id)
+    ).first()
+    if failed_job.status != "failed":
+        raise ValueError(...)
+    if failed_job.retry_count >= failed_job.max_retries:
+        raise ValueError(...)
+    return self.trigger_once(
+        goal=goal,
+        force=force,
+        trigger_type="retry",
+        retry_count=failed_job.retry_count + 1,
+        max_retries=failed_job.max_retries,
+        retry_of_job_id=job_id,
+    )
+```
+
+意思是：
+
+```text
+先找到旧 job。
+只有 failed 状态的 job 才能重试。
+如果已经达到最大重试次数，就拒绝。
+否则重新调用 trigger_once。
+新 job 的 trigger_type 是 retry。
+新 job 的 retry_of_job_id 指向旧 job_id。
+```
+
+一句话理解：
+
+```text
+retry_failed_job 不会复活旧 job。
+它会创建一条新的 retry job，并保留“我是重试哪条失败 job”的关系。
+```
+
 一句话总结：
 
 ```text
 AgentWorker = 后台触发器。
 它让 Agent 可以自己产生待办，但不越过审批。
+现在它还会记录每次后台触发、避免本地并发触发，并支持手动重试失败 job。
 ```
 
 ### `get_agent_inbox`
@@ -4469,10 +4768,10 @@ Inbox = Agent 的待办中心。
    这是当前最像 Agent 运行时的文件。
 
 4. 第 14 节：api.py
-   看懂 API 怎么复用 AgentRuntime，以及 serve 怎么启动本地服务。
+   看懂 API 怎么复用 AgentRuntime，token 怎么检查，审计字段怎么传，以及 serve 怎么启动本地服务。
 
 5. 第 15 节：worker.py / inbox.py
-   看懂后台触发和待处理中心。
+   看懂后台触发、job 记录、运行锁、失败重试和待处理中心。
 
 6. 第 3 节：app.py
    看懂 tick、approve、explain 三条传统命令主线。

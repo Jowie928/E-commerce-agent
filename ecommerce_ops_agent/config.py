@@ -37,12 +37,18 @@ class WorkerSettings:
 
 
 @dataclass(frozen=True)
+class SecuritySettings:
+    api_token: str | None = None
+
+
+@dataclass(frozen=True)
 class AgentConfig:
     database: DatabaseSettings = field(default_factory=DatabaseSettings)
     trace: TraceSettings = field(default_factory=TraceSettings)
     memory: MemorySettings = field(default_factory=MemorySettings)
     llm: LLMSettings = field(default_factory=LLMSettings)
     worker: WorkerSettings = field(default_factory=WorkerSettings)
+    security: SecuritySettings = field(default_factory=SecuritySettings)
 
 
 def load_agent_config(
@@ -81,6 +87,7 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
 def _env_overrides() -> dict[str, Any]:
     llm: dict[str, Any] = {}
     worker: dict[str, Any] = {}
+    security: dict[str, Any] = {}
     if os.getenv("LLM_ENABLED") is not None:
         llm["enabled"] = os.getenv("LLM_ENABLED", "").lower() in {"1", "true", "yes", "on"}
     if os.getenv("OPENAI_API_KEY"):
@@ -95,11 +102,15 @@ def _env_overrides() -> dict[str, Any]:
         worker["interval_seconds"] = int(os.getenv("AGENT_WORKER_INTERVAL_SECONDS", "300"))
     if os.getenv("AGENT_WORKER_GOAL"):
         worker["goal"] = os.getenv("AGENT_WORKER_GOAL")
+    if os.getenv("AGENT_API_TOKEN"):
+        security["api_token"] = os.getenv("AGENT_API_TOKEN")
     overrides: dict[str, Any] = {}
     if llm:
         overrides["llm"] = llm
     if worker:
         overrides["worker"] = worker
+    if security:
+        overrides["security"] = security
     return overrides
 
 
@@ -119,6 +130,9 @@ def _agent_config_to_dict(config: AgentConfig) -> dict[str, Any]:
             "interval_seconds": config.worker.interval_seconds,
             "goal": config.worker.goal,
         },
+        "security": {
+            "api_token": config.security.api_token,
+        },
     }
 
 
@@ -128,6 +142,7 @@ def _dict_to_agent_config(data: dict[str, Any]) -> AgentConfig:
     memory = data.get("memory", {})
     llm = data.get("llm", {})
     worker = data.get("worker", {})
+    security = data.get("security", {})
     return AgentConfig(
         database=DatabaseSettings(path=Path(database.get("path", "data/ecommerce_agent.db"))),
         trace=TraceSettings(path=Path(trace.get("path", ".traces/latest.jsonl"))),
@@ -142,5 +157,8 @@ def _dict_to_agent_config(data: dict[str, Any]) -> AgentConfig:
         worker=WorkerSettings(
             interval_seconds=int(worker.get("interval_seconds", 300)),
             goal=str(worker.get("goal", "检查库存并提出补货建议")),
+        ),
+        security=SecuritySettings(
+            api_token=security.get("api_token") or None,
         ),
     )

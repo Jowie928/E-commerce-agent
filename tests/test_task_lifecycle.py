@@ -4,9 +4,9 @@ from pathlib import Path
 from sqlmodel import select
 
 import ecommerce_ops_agent.app as app_module
-from ecommerce_ops_agent.app import approve_action, explain_sku, run_tick
+from ecommerce_ops_agent.app import approve_action, explain_sku, reject_action, run_tick
 from ecommerce_ops_agent.data.database import get_session, init_db
-from ecommerce_ops_agent.data.models import AgentDecision, OpsTask
+from ecommerce_ops_agent.data.models import AgentDecision, AuditLogRecord, OpsTask
 from ecommerce_ops_agent.data.seed import seed_demo_data
 
 
@@ -111,3 +111,49 @@ def test_explain_sku_mentions_existing_pending_task(tmp_path: Path):
     assert explanation.pending_task_status == "pending"
     assert explanation.recommended_action_id is None
     assert "已有待处理补货任务 TASK-ACT-RESTOCK-SKU-A" in explanation.explanation
+
+
+def test_action_and_task_mutations_write_audit_log(tmp_path: Path):
+    db_path, trace_path = _seed_demo(tmp_path)
+    approve_action(
+        db_path=db_path,
+        trace_path=trace_path,
+        action_id="ACT-RESTOCK-SKU-A",
+        actor="operator-1",
+        source="cli",
+        request_id="REQ-APPROVE",
+    )
+    complete_task = getattr(app_module, "complete_task")
+    complete_task(
+        db_path=db_path,
+        trace_path=trace_path,
+        task_id="TASK-ACT-RESTOCK-SKU-A",
+        actual_quantity=200,
+        note="已向 SUP-1 下单",
+        actor="operator-1",
+        source="cli",
+        request_id="REQ-COMPLETE",
+    )
+    reject_action(
+        db_path=db_path,
+        trace_path=trace_path,
+        action_id="ACT-RESTOCK-SKU-C",
+        reason="先复核",
+        actor="operator-2",
+        source="cli",
+        request_id="REQ-REJECT",
+    )
+
+    with get_session(db_path) as session:
+        audit_events = session.exec(select(AuditLogRecord).order_by(AuditLogRecord.id)).all()
+
+    assert [event.action for event in audit_events] == [
+        "approve_action",
+        "complete_task",
+        "reject_action",
+    ]
+    assert audit_events[0].actor == "operator-1"
+    assert audit_events[0].target_ref == "ACT-RESTOCK-SKU-A"
+    assert audit_events[1].request_id == "REQ-COMPLETE"
+    assert audit_events[1].target_ref == "TASK-ACT-RESTOCK-SKU-A"
+    assert audit_events[2].actor == "operator-2"
