@@ -90,3 +90,17 @@ def test_api_exposes_trigger_latest_run_and_inbox(tmp_path: Path):
     assert skipped["triggered"] is False
     assert skipped["skipped"] is True
     assert skipped["existing_waiting_run_ids"] == [triggered["run"]["run_id"]]
+
+
+def test_api_agent_run_uses_shell(tmp_path: Path):
+    db_path, trace_path = _seed_demo(tmp_path)
+    client = TestClient(create_api_app(db_path=db_path, trace_path=trace_path))
+
+    response = client.post("/agent/run", json={"goal": "检查库存并提出补货建议"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["route"]["intent"] == "inventory_check"
+    assert body["route"]["supported"] is True
+    assert body["run"]["status"] == "waiting_for_approval"
+    assert "ACT-RESTOCK-SKU-A" in body["run"]["action_ids"]

@@ -1,6 +1,6 @@
 # E-commerce Ops Agent
 
-一个透明、可控、可评测的电商运营 Agent demo。当前版本聚焦库存和补货风险：生成 demo 数据，主动扫描库存风险，按销量、补货周期、安全库存、MOQ 和供应商库存计算补货建议，经过人工 approve 后写入任务记录，并支持查看、完成和取消本地任务。新版增加了 `AgentRuntime`、`AgentWorker`、`AgentScheduler`、`Inbox`、worker job 记录、运行锁、失败重试、API token 鉴权和审计日志，可以把一次目标执行记录成可暂停、可恢复的 Agent run（Agent 运行），也可以由可持久化调度器触发检查并汇总待处理事项。
+一个透明、可控、可评测的电商运营 Agent demo。当前版本聚焦库存和补货风险：生成 demo 数据，主动扫描库存风险，按销量、补货周期、安全库存、MOQ 和供应商库存计算补货建议，经过人工 approve 后写入任务记录，并支持查看、完成和取消本地任务。新版增加了 `AgentShell`（Agent 统一入口）、`GoalRouter`（目标路由器）、`AgentRuntime`、`AgentWorker`、`AgentScheduler`、`Inbox`、worker job 记录、运行锁、失败重试、API token 鉴权和审计日志，可以先接收一个自然语言目标，再判断当前能否执行，并把一次目标执行记录成可暂停、可恢复的 Agent run（Agent 运行）。
 
 ## 项目定位
 
@@ -11,13 +11,14 @@
 - CLI（命令行界面）：适合你在本机一步步试用。
 - API（外部接口）：适合以后接前端、服务或其他自动化程序。
 
-它们共享同一套业务组件，不是两套不同逻辑。
+它们共享同一套 `AgentShell -> GoalRouter -> AgentRuntime` 链路，不是两套不同逻辑。
 
 ## 快速开始
 
 ```powershell
 python -m pip install typer rich sqlmodel pydantic pyyaml fastapi uvicorn pytest
-python -m ecommerce_ops_agent.cli demo
+python -m ecommerce_ops_agent.cli seed
+python -m ecommerce_ops_agent.cli agent "检查库存并提出补货建议"
 python -m ecommerce_ops_agent.cli status
 python -m ecommerce_ops_agent.cli events
 python -m ecommerce_ops_agent.cli approve-latest
@@ -41,6 +42,7 @@ python -m ecommerce_ops_agent.cli inbox
 
 - `seed`: 初始化 SQLite demo 数据。
 - `demo`: 一键初始化 demo 数据，并创建一次等待审批的 AgentRun。
+- `agent GOAL`: 把自然语言目标交给 AgentShell，由 GoalRouter 判断能否执行，再创建 AgentRun。
 - `status`: 查看最近一次 AgentRun；也可以传 RUN_ID 查看指定运行。
 - `events`: 查看最近一次 AgentRun 的运行事件流；也可以传 RUN_ID 查看指定运行。
 - `approve-latest`: 批准最近一次等待审批的 AgentRun 的第一个动作。
@@ -68,7 +70,7 @@ python -m ecommerce_ops_agent.cli inbox
 日常试用优先用简洁命令：
 
 ```text
-demo -> status -> events -> approve-latest -> tasks
+seed -> agent "检查库存并提出补货建议" -> status -> events -> approve-latest -> tasks
 ```
 
 后台触发试用优先用：
@@ -77,7 +79,7 @@ demo -> status -> events -> approve-latest -> tasks
 seed -> trigger -> inbox -> approve-latest -> inbox
 ```
 
-`run-goal`、`run-status`、`run-approve` 是更显式的调试入口，适合你想手动指定 run_id 和 action_id 时使用。
+`demo` 仍然保留，适合一条命令完成 seed 和创建 Run。`run-goal`、`run-status`、`run-approve` 是更显式的调试入口，适合你想手动指定 run_id 和 action_id 时使用。
 
 ## API 路由
 
@@ -85,6 +87,7 @@ API 是 Application Programming Interface（应用程序接口）。当前 `ecom
 
 - `GET /health`: 健康检查。
 - `GET /ready`: 就绪检查，会确认数据库可访问。
+- `POST /agent/run`: 统一 Agent 入口，先经过 AgentShell 和 GoalRouter，再创建 AgentRun。
 - `POST /agent/runs`: 创建一次 AgentRun。
 - `POST /agent/runs/trigger`: 由 AgentWorker 触发一次后台检查。
 - `GET /agent/runs/latest`: 查看最近一次 AgentRun。
@@ -186,12 +189,13 @@ CLI 参数 > 环境变量 > config/agent.local.yaml > config/agent.yaml > 代码
 - 使用 `tasks`、`complete` 和 `cancel` 支持本地任务闭环。
 - `tick` 会识别已有 pending 补货任务，避免对同一个 SKU 重复生成补货建议。
 - 使用 `AgentRuntime` 把一次目标执行拆成可记录步骤：观察库存、检测风险、生成计划、安全检查、等待审批、执行工具、记录结果。
+- 使用 `AgentShell` 作为统一入口，先由 `GoalRouter` 判断目标是否属于当前支持的库存巡检，再调用 `AgentRuntime`。
 - 使用状态机约束 AgentRun 状态迁移：`created -> running -> waiting_for_approval -> approved -> executing -> completed`。
 - 使用 `AgentRunRecord` 和 `AgentRunStepRecord` 保存 Agent 运行状态和步骤历史。
 - 使用运行事件流展示每一步事件，例如 `observe_inventory`、`detect_risk`、`plan_action`、`wait_for_approval`。
 - 使用 `AgentWorker` 提供后台触发入口，默认有待审批 Run 时不重复创建新 Run。
 - 使用 `Inbox` 汇总待审批 AgentRun 和 pending 任务。
-- 使用 FastAPI 提供 `/agent/runs`、`/agent/runs/trigger`、`/agent/runs/latest`、`/agent/inbox`、`/agent/runs/{run_id}`、`/agent/runs/{run_id}/events`、`/agent/runs/{run_id}/approve` 和任务接口，方便后续接前端或服务。
+- 使用 FastAPI 提供 `/agent/run`、`/agent/runs`、`/agent/runs/trigger`、`/agent/runs/latest`、`/agent/inbox`、`/agent/runs/{run_id}`、`/agent/runs/{run_id}/events`、`/agent/runs/{run_id}/approve` 和任务接口，方便后续接前端或服务。
 - 可选接入 OpenAI Responses API，让 `explain`、`ask` 和 `report` 的文字更自然。
 - 使用 GuardrailPolicy 强制高风险动作人工确认。
 - 使用 ToolRegistry 执行白名单工具，当前只允许创建补货任务。

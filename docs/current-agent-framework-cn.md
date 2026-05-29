@@ -8,6 +8,9 @@
 
 ```text
 准备假数据
+  -> 把目标交给 AgentShell（Agent 统一入口）
+  -> GoalRouter（目标路由器）判断目标是否支持
+  -> 支持的库存巡检目标进入 AgentRuntime
   -> 扫描库存风险
   -> 解释某个商品为什么危险
   -> 用 ask 回答简单运营问题
@@ -40,7 +43,7 @@ config/agent.local.yaml：本机私密配置，已被 .gitignore 忽略，可以
 
 ```text
 CLI（命令行界面）：你在终端里一步步试用。
-API（外部接口）：后续前端或服务可以调用同一套 AgentRuntime。
+API（外部接口）：后续前端或服务可以调用同一套 AgentShell 和 AgentRuntime。
 ```
 
 ## 1. 你会用到的命令
@@ -49,6 +52,7 @@ API（外部接口）：后续前端或服务可以调用同一套 AgentRuntime�
 
 ```powershell
 python -m ecommerce_ops_agent.cli demo
+python -m ecommerce_ops_agent.cli agent "检查库存并提出补货建议"
 python -m ecommerce_ops_agent.cli status
 python -m ecommerce_ops_agent.cli events
 python -m ecommerce_ops_agent.cli trigger
@@ -83,6 +87,7 @@ python -m ecommerce_ops_agent.cli trace-summary
 
 ```text
 demo（一键准备数据并创建 AgentRun）
+  -> agent "检查库存并提出补货建议"（把目标交给 AgentShell）
   -> status（查看最近一次 AgentRun）
   -> events（查看最近一次 AgentRun 的事件流）
   -> approve-latest（批准最近一次待审批动作）
@@ -133,6 +138,8 @@ seed（生成假数据）
 | Eval | 自动评测 | 检查 Agent 是否按预期发现风险和生成建议 |
 | Memory | 业务记忆 | 当前是 YAML/Markdown 文件，保存 SKU 备注等背景 |
 | AgentRuntime | Agent 运行时/调度核心 | 把一次目标执行拆成步骤，并支持暂停和恢复 |
+| AgentShell | Agent 统一入口 | 接收目标，先判断能不能执行，再调用运行时 |
+| GoalRouter | 目标路由器 | 把目标分成当前支持或不支持的能力 |
 | AgentRun | Agent 运行 | 一次目标执行记录，例如 `RUN-...` |
 | AgentRunRecord | Agent 运行记录 | 保存 run_id、goal、status 和结果 JSON |
 | AgentRunStepRecord | Agent 步骤记录 | 保存每一步名称、状态、摘要和 payload |
@@ -177,7 +184,12 @@ seed（生成假数据）
   v
 CLI（命令行入口） / API（外部接口）
   |
-  +--> AgentRuntime（Agent 运行时：run-goal 和 API run 使用）
+  +--> AgentShell（Agent 统一入口：agent 命令和 /agent/run 使用）
+  |      |
+  |      +--> GoalRouter（目标路由器：判断目标是否是库存巡检）
+  |      +--> AgentRuntime（Agent 运行时：创建可暂停、可恢复的 AgentRun）
+  |
+  +--> AgentRuntime（Agent 运行时：run-goal 和旧 API run 使用）
   |      |
   |      +--> AgentRunStatus（运行状态机：约束状态变化）
   |      +--> DataGateway（数据网关：读取库存上下文）
@@ -192,7 +204,7 @@ CLI（命令行入口） / API（外部接口）
   |      +--> WorkerJobRecord（后台任务运行记录：记录 started/completed/skipped/failed）
   |      +--> WorkerLockRecord（运行锁：避免同一时间重复触发）
   |      +--> Inbox（待处理中心：检查是否已有等待审批 Run）
-  |      +--> AgentRuntime（真正创建 AgentRun）
+  |      +--> AgentShell（统一入口：先判断目标，再创建 AgentRun）
   |      +--> retry-job（失败 job 可手动重试）
   |
   +--> AgentScheduler（调度器：serve --with-worker / schedule API 使用）
@@ -224,6 +236,8 @@ CLI（命令行入口） / API（外部接口）
 | --- | --- | --- |
 | CLI | 命令行入口 | `ecommerce_ops_agent/cli.py` |
 | API | 外部接口 | `ecommerce_ops_agent/api.py` |
+| AgentShell | Agent 统一入口 | `ecommerce_ops_agent/agent/shell.py` |
+| GoalRouter | 目标路由器 | `ecommerce_ops_agent/agent/shell.py` |
 | AgentRuntime | Agent 运行时/调度核心 | `ecommerce_ops_agent/agent/runtime.py` |
 | AgentScheduler | Agent 调度器 | `ecommerce_ops_agent/agent/scheduler.py` |
 | AgentWorker | Agent 后台工作器 | `ecommerce_ops_agent/agent/worker.py` |
@@ -307,7 +321,40 @@ seed + run-goal 的合并版。
 
 它的目的不是隐藏系统逻辑，而是让你先跑通流程，不用一开始就复制一堆编号。
 
-## 7. 命令 3：tick（巡检库存）
+## 7. 命令 3：agent（统一 Agent 入口）
+
+你输入：
+
+```powershell
+python -m ecommerce_ops_agent.cli agent "检查库存并提出补货建议"
+```
+
+内部顺序：
+
+```text
+CLI（命令行入口）
+  -> AgentShell.run（Agent 统一入口）
+      -> GoalRouter.route（目标路由器）
+          -> 判断目标里是否有“库存、补货、断货、SKU、巡检”
+          -> 返回 intent = inventory_check
+      -> AgentRuntime.start_run（创建一次 AgentRun）
+          -> observe_inventory（观察库存）
+          -> detect_risk（检测风险）
+          -> plan_action（生成动作建议）
+          -> check_guardrail（安全护栏检查）
+          -> wait_for_approval（等待审批）
+  -> CLI 打印 Route、Run、Status、Actions 和步骤表
+```
+
+你可以把它理解成：
+
+```text
+agent 命令 = 先把目标交给 Agent，再由 Agent 决定当前能不能做。
+```
+
+当前它只支持库存巡检目标。如果你输入“帮我处理退款”，GoalRouter 会返回 unsupported（不支持），AgentShell 会报错，并且不会创建 AgentRun。这样做的目的是避免把不支持的目标错误地跑进库存流程。
+
+## 8. 命令 4：tick（巡检库存）
 
 你输入：
 
@@ -380,7 +427,7 @@ SUP-1 当前只有 200 件，所以最终建议补货 200 件
 仍有 10 件供应缺口，需要人工审批时确认
 ```
 
-## 8. 命令 4：status / events / approve-latest（简洁版查看和继续运行）
+## 9. 命令 5：status / events / approve-latest（简洁版查看和继续运行）
 
 你输入：
 
@@ -454,7 +501,7 @@ approve-latest 仍然是你主动输入的批准命令。
 系统不会自己越过审批。
 ```
 
-## 9. 命令 5：run-goal / run-status / run-approve（一次真正的 AgentRun）
+## 10. 命令 6：run-goal / run-status / run-approve（一次真正的 AgentRun）
 
 这三个命令是新版最重要的变化。
 
@@ -582,7 +629,7 @@ run-status 可以随时查看这次 AgentRun 的步骤。
 
 这就是当前版本从“命令行模拟”往“真正 Agent 运行时”迈出的一步。
 
-## 10. 命令 6：explain SKU-A（解释某个商品）
+## 11. 命令 7：explain SKU-A（解释某个商品）
 
 你输入：
 
@@ -647,7 +694,7 @@ explain 只解释，不执行。
 explain 不会创建任务。
 ```
 
-## 11. 命令 7：approve（批准建议）
+## 12. 命令 8：approve（批准建议）
 
 你输入：
 
@@ -694,7 +741,7 @@ approve 是当前主要写操作。
 只有 approve 会创建补货任务。
 ```
 
-## 12. 命令 8：tasks / complete / cancel（任务闭环）
+## 13. 命令 9：tasks / complete / cancel（任务闭环）
 
 你输入：
 
@@ -734,7 +781,7 @@ complete/cancel 是本地任务状态处理。
 它也不会自动修改真实库存。
 ```
 
-## 13. 命令 9：eval（自动评测）
+## 14. 命令 10：eval（自动评测）
 
 你输入：
 
@@ -770,7 +817,7 @@ CLI（命令行入口）
 它必须真的发现风险、生成建议、解释证据，并能创建和完成本地任务。
 ```
 
-## 14. 命令 10：trace-summary（查看运行摘要）
+## 15. 命令 11：trace-summary（查看运行摘要）
 
 你输入：
 
@@ -820,6 +867,7 @@ create_api_app(db_path, trace_path)
 
 ```text
 GET  /health
+POST /agent/run
 POST /agent/runs
 POST /agent/runs/trigger
 GET  /agent/runs/latest
@@ -841,7 +889,7 @@ POST /tasks/{task_id}/cancel
 API route（接口路由）
   |
   v
-AgentRuntime / app.py 任务函数
+AgentShell / AgentRuntime / app.py 任务函数
   |
   v
 数据库和 trace
@@ -887,8 +935,10 @@ http://127.0.0.1:8000
   -> 命令结束
 
 新版 AgentRun：
-你输入 run-goal
-  -> CLI 调用 AgentRuntime.start_run
+你输入 agent "检查库存并提出补货建议"
+  -> CLI 调用 AgentShell.run
+  -> GoalRouter 判断目标是 inventory_check
+  -> AgentShell 调用 AgentRuntime.start_run
   -> AgentRuntime 保存 Run 和 Step
   -> AgentRuntime 按状态机推进 created -> running -> waiting_for_approval
   -> 如果需要审批，就暂停
@@ -904,7 +954,8 @@ http://127.0.0.1:8000
   -> AgentWorker 抢 WorkerLockRecord
   -> 如果锁已存在，就跳过，避免并发触发
   -> 如果已有 waiting_for_approval 的 Run，就跳过，避免重复建议
-  -> 如果没有等待审批 Run，就调用 AgentRuntime.start_run
+  -> 如果没有等待审批 Run，就调用 AgentShell.run
+  -> AgentShell 再调用 AgentRuntime.start_run
   -> 新 Run 进入 waiting_for_approval 或 completed
   -> job 最后记录为 completed/skipped/failed
 
@@ -920,7 +971,7 @@ API 服务：
   -> CLI 调用 create_api_app
   -> uvicorn 启动 FastAPI server
   -> 如果配置了 API token，请求要带 X-Agent-Token
-  -> 前端或其他服务可以调用 /ready、/agent/runs、/events、/approve、/tasks、/agent/schedule、/agent/worker/status
+  -> 前端或其他服务可以调用 /ready、/agent/run、/agent/runs、/events、/approve、/tasks、/agent/schedule、/agent/worker/status
 ```
 
 对应关系：
@@ -929,6 +980,7 @@ API 服务：
 | --- | --- | --- |
 | `seed` | `seed_demo_data` | 生成假数据 |
 | `demo` | `seed_demo_data` + `AgentRuntime.start_run` | 一键准备数据并创建 AgentRun |
+| `agent GOAL` | `AgentShell.run` | 把目标交给 Agent，先路由再创建 AgentRun |
 | `status` | `AgentRuntime.get_run` | 查看最近一次或指定 AgentRun |
 | `events` | `AgentRuntime.get_events` | 查看最近一次或指定 AgentRun 的事件流 |
 | `trigger` | `AgentWorker.trigger_once` | 手动触发一次后台检查 |
@@ -1091,43 +1143,46 @@ serve：如何把当前能力暴露成本地 API
 第 1 步：ecommerce_ops_agent/cli.py
   只看每个命令调用了哪个函数。
 
-第 2 步：ecommerce_ops_agent/agent/runtime.py
+第 2 步：ecommerce_ops_agent/agent/shell.py
+  重点看 AgentShell、GoalRouter，理解目标怎么先被路由。
+
+第 3 步：ecommerce_ops_agent/agent/runtime.py
   重点看 AgentRunStatus、start_run、get_run、get_events、approve_run，理解一次 AgentRun 怎么暂停和恢复。
 
-第 3 步：ecommerce_ops_agent/agent/worker.py
+第 4 步：ecommerce_ops_agent/agent/worker.py
   重点看 trigger_once、retry_failed_job，理解后台触发、job 记录、运行锁和失败重试。
 
-第 4 步：ecommerce_ops_agent/agent/scheduler.py
+第 5 步：ecommerce_ops_agent/agent/scheduler.py
   重点看 get_schedule、pause、resume、run_now、run_due_once，理解调度状态怎么控制 worker。
 
-第 5 步：ecommerce_ops_agent/agent/inbox.py
+第 6 步：ecommerce_ops_agent/agent/inbox.py
   重点看 get_agent_inbox，理解待处理中心怎么汇总 Run 和任务。
 
-第 6 步：ecommerce_ops_agent/app.py
+第 7 步：ecommerce_ops_agent/app.py
   重点看 run_tick、explain_sku、approve_action、list_tasks、complete_task、cancel_task。
 
-第 7 步：ecommerce_ops_agent/api.py
-  理解外部接口怎么调用 AgentRuntime 和任务函数。
+第 8 步：ecommerce_ops_agent/api.py
+  理解外部接口怎么调用 AgentShell、AgentRuntime 和任务函数。
 
-第 8 步：ecommerce_ops_agent/gateway/data_gateway.py
+第 9 步：ecommerce_ops_agent/gateway/data_gateway.py
   理解 InventoryContext（库存上下文）从哪里来。
 
-第 9 步：ecommerce_ops_agent/detectors/inventory_risk.py
+第 10 步：ecommerce_ops_agent/detectors/inventory_risk.py
   理解怎么计算“还能卖几天”和“补货要几天”。
 
-第 10 步：ecommerce_ops_agent/agent/planner.py
+第 11 步：ecommerce_ops_agent/agent/planner.py
   理解告警怎么变成补货建议。
 
-第 11 步：ecommerce_ops_agent/guardrails/policy.py
+第 12 步：ecommerce_ops_agent/guardrails/policy.py
   理解为什么建议不能直接执行，为什么需要人工审批。
 
-第 12 步：ecommerce_ops_agent/agent/explainer.py
+第 13 步：ecommerce_ops_agent/agent/explainer.py
   理解 explain SKU-A 的解释文字怎么从证据拼出来。
 
-第 13 步：ecommerce_ops_agent/tools/registry.py
+第 14 步：ecommerce_ops_agent/tools/registry.py
   理解工具白名单。
 
-第 14 步：ecommerce_ops_agent/tools/ops_tasks.py
+第 15 步：ecommerce_ops_agent/tools/ops_tasks.py
   理解 approve 后真正写数据库的位置。
 ```
 

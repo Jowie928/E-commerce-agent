@@ -22,6 +22,7 @@ seed 初始化数据
   -> status 查看最近一次 AgentRun
   -> events 查看最近一次 AgentRun 的运行事件
   -> trigger 由 AgentWorker 触发一次后台检查
+  -> AgentWorker 也先走 AgentShell，再进入 AgentRuntime
   -> inbox 查看等待审批 Run 和 pending 任务
   -> AgentRuntime 观察库存、检测风险、生成计划、检查安全护栏
   -> 如果需要人工审批，就暂停在 waiting_for_approval
@@ -65,6 +66,8 @@ CLI = Command Line Interface，命令行界面
 SKU = Stock Keeping Unit，库存单位，这里就是商品编码
 context = 上下文，做判断所需的一整包背景数据
 trace = 运行记录，用来回看 Agent 做过哪些步骤
+AgentShell = Agent 统一入口，先接收目标，再决定走哪条能力
+GoalRouter = 目标路由器，把目标分到支持或不支持的能力
 Detector = 检测器，负责发现风险
 Planner = 计划器，负责把风险变成动作建议
 Guardrail = 安全护栏，负责拦截不安全动作、要求人工审批
@@ -79,7 +82,7 @@ AgentRunStatus = Agent 运行状态，用固定状态约束一次 Run 只能按�
 status_history = 状态历史，记录 created、running、waiting_for_approval 等状态变化
 events = 事件命令，查看一次 AgentRun 的运行事件流
 Runtime events = 运行事件流，把步骤记录转换成更像日志的事件列表
-AgentWorker = Agent 后台工作器，负责触发 AgentRuntime
+AgentWorker = Agent 后台工作器，负责触发 AgentShell
 AgentScheduler = Agent 调度器，负责根据数据库里的调度状态触发 AgentWorker
 AgentScheduleRecord = Agent 调度记录，保存 enabled、interval_seconds、goal、next_run_at、last_run_at
 WorkerJobRecord = worker job 记录，保存后台触发的状态、失败原因和重试关系
@@ -114,24 +117,25 @@ eval = evaluation，评测，用固定样例检查 Agent 是否按预期工作
 
 第一轮建议只看下面这些文件，不要一开始就跳去测试和底层数据库模型。
 
-注意：本文正文按项目迭代顺序写，所以 `runtime.py` 和 `api.py` 在后面的第 13、14 节。你的实际阅读顺序可以先读第 1、2 节，再跳到第 13、14 节，然后回到第 3 节。
+注意：本文正文按项目迭代顺序写，所以 `shell.py`、`runtime.py` 和 `api.py` 在后面。你的实际阅读顺序可以先读第 1、2 节，再跳到 `shell.py`、第 13、14 节，然后回到第 3 节。
 
 ```text
 1. 第 1 节 config.py：配置怎么加载
 2. 第 2 节 cli.py：命令从哪里进来
-3. 第 13 节 runtime.py：AgentRun 怎么创建、暂停、恢复、输出事件
-4. 第 14 节 api.py：API 怎么调用 AgentRuntime，serve 怎么启动服务，token 和审计字段怎么传
-5. 第 15 节 scheduler.py / worker.py / inbox.py：调度器、后台触发、job 记录、运行锁、失败重试和待处理中心怎么工作
-6. 第 3 节 app.py：传统命令的主调度怎么串起来
-7. 第 4 节 schemas.py：Agent 内部传递的数据对象
-8. 第 5 节 data_gateway.py：数据库数据怎么整理成上下文
-9. 第 6 节 inventory_risk.py：风险告警怎么产生
-10. 第 7 节 planner.py：告警怎么变成动作建议
-11. 第 8 节 intent_router.py：ask 问题怎么分流到已有能力
-12. 第 9 节 llm/client.py 和 llm/prompts.py：LLM 怎么被限制在文本层
-13. 第 10 节 policy.py：为什么动作必须人工审批
-14. 第 11 节 explainer.py：解释器怎么把结果翻译成人话
-15. 第 12 节 registry.py / ops_tasks.py：approve 后怎么真正写任务
+3. 新增 shell.py：AgentShell 怎么先判断目标，再调用 AgentRuntime
+4. 第 13 节 runtime.py：AgentRun 怎么创建、暂停、恢复、输出事件
+5. 第 14 节 api.py：API 怎么调用 AgentShell 和 AgentRuntime，serve 怎么启动服务，token 和审计字段怎么传
+6. 第 15 节 scheduler.py / worker.py / inbox.py：调度器、后台触发、job 记录、运行锁、失败重试和待处理中心怎么工作
+7. 第 3 节 app.py：传统命令的主调度怎么串起来
+8. 第 4 节 schemas.py：Agent 内部传递的数据对象
+9. 第 5 节 data_gateway.py：数据库数据怎么整理成上下文
+10. 第 6 节 inventory_risk.py：风险告警怎么产生
+11. 第 7 节 planner.py：告警怎么变成动作建议
+12. 第 8 节 intent_router.py：ask 问题怎么分流到已有能力
+13. 第 9 节 llm/client.py 和 llm/prompts.py：LLM 怎么被限制在文本层
+14. 第 10 节 policy.py：为什么动作必须人工审批
+15. 第 11 节 explainer.py：解释器怎么把结果翻译成人话
+16. 第 12 节 registry.py / ops_tasks.py：approve 后怎么真正写任务
 ```
 
 ---
@@ -247,7 +251,7 @@ config.py = Agent 的配置入口。
 ecommerce_ops_agent/cli.py
 ```
 
-CLI 是 Command Line Interface（命令行界面）。你在终端里输入的 `demo`、`status`、`events`、`trigger`、`inbox`、`worker`、`retry-job`、`approve-latest`、`serve`、`serve --with-worker`、`seed`、`tick`、`explain`、`approve`、`tasks`、`complete`、`cancel`，都会先进入这个文件。
+CLI 是 Command Line Interface（命令行界面）。你在终端里输入的 `agent`、`demo`、`status`、`events`、`trigger`、`inbox`、`worker`、`retry-job`、`approve-latest`、`serve`、`serve --with-worker`、`seed`、`tick`、`explain`、`approve`、`tasks`、`complete`、`cancel`，都会先进入这个文件。
 
 一句话理解：
 
@@ -276,6 +280,7 @@ console 是 Rich（终端美化库）创建出来的输出工具。
 version
 seed
 demo
+agent
 status
 events
 trigger
@@ -378,11 +383,12 @@ seed 是初始化数据，必须写入本地 SQLite 数据库。
 seed = 给 Agent 准备一套演示业务数据
 ```
 
-### 新版简洁命令：`demo` / `status` / `events` / `trigger` / `inbox` / `approve-latest` / `serve`
+### 新版简洁命令：`agent` / `demo` / `status` / `events` / `trigger` / `inbox` / `approve-latest` / `serve`
 
 这几个命令可以理解成：
 
 ```text
+agent = 把目标交给 AgentShell，先路由再创建 AgentRun
 demo = 一键准备数据，并创建一次 AgentRun
 status = 查看最近一次 AgentRun 的当前状态
 events = 查看最近一次 AgentRun 的运行事件
@@ -412,6 +418,20 @@ run = AgentRuntime(db_path=db_path, trace_path=trace_path).start_run(goal=goal)
 先确保 demo 数据存在。
 再让 AgentRuntime 开始一次运行。
 最后把这次 Run 打印出来。
+```
+
+#### `agent`
+
+```python
+result = AgentShell(db_path=db_path, trace_path=trace_path).run(goal)
+```
+
+意思是：
+
+```text
+把用户输入的 goal 交给 AgentShell。
+AgentShell 会先用 GoalRouter 判断目标是否支持。
+支持时才会创建 AgentRun。
 ```
 
 #### `status`
@@ -538,7 +558,7 @@ http://127.0.0.1:8000
 ```text
 serve 只是启动服务。
 它本身不扫描库存、不创建任务。
-只有外部请求调用 /agent/runs 或 /approve 时，才会触发 AgentRuntime 写数据。
+只有外部请求调用 /agent/run、/agent/runs 或 /approve 时，才会触发 AgentShell 或 AgentRuntime 写数据。
 ```
 
 ### 第 35-43 行：`tick` 触发一次库存巡检
@@ -3382,6 +3402,201 @@ create_restock_task 把这个建议写成 OpsTask。
 
 ---
 
+## 新增：`shell.py`：Agent 统一入口怎么决定走哪条能力
+
+文件路径：
+
+```text
+ecommerce_ops_agent/agent/shell.py
+```
+
+`shell.py` 可以理解成：
+
+```text
+它不负责判断库存风险，也不负责执行补货工具。
+它先判断用户给的目标 goal 当前能不能做。
+如果能做，就把目标交给 AgentRuntime。
+如果不能做，就明确报错，不创建错误的 AgentRun。
+```
+
+入口是这一句：
+
+```python
+AgentShell(db_path, trace_path).run(goal)
+```
+
+意思是：
+
+```text
+给我数据库路径 db_path
+给我运行记录路径 trace_path
+再给我一个目标 goal
+我先判断这个目标能不能执行
+如果能执行，我返回 AgentShellResult
+```
+
+整体流程：
+
+```text
+1. 接收目标 goal
+2. 调用 GoalRouter.route(goal)
+3. 判断目标是不是库存巡检类目标
+4. 如果不支持，抛出 ValueError，并且不创建 AgentRun
+5. 如果支持，调用 AgentRuntime.start_run(goal)
+6. 把目标、路由结果和 AgentRun 打包返回
+```
+
+### `GoalRoute`：路由结果
+
+```python
+class GoalRoute(BaseModel):
+    intent: str
+    supported: bool
+    reason: str = ""
+```
+
+意思是：
+
+```text
+GoalRoute = 目标路由结果。
+它回答三个问题：
+
+intent = 这个目标被识别成什么意图
+supported = 当前版本支不支持这个目标
+reason = 为什么这样判断
+```
+
+例如你输入：
+
+```text
+检查库存并提出补货建议
+```
+
+它会返回：
+
+```text
+intent = inventory_check（库存巡检）
+supported = true（支持）
+reason = 识别为库存巡检目标。
+```
+
+如果你输入：
+
+```text
+帮我处理退款
+```
+
+它会返回不支持，然后 AgentShell 报错：
+
+```text
+暂不支持目标：帮我处理退款。当前只支持库存巡检目标。
+```
+
+### `AgentShellResult`：统一入口返回值
+
+```python
+class AgentShellResult(BaseModel):
+    goal: str
+    route: GoalRoute
+    run: AgentRunView | None = None
+```
+
+意思是：
+
+```text
+AgentShellResult = AgentShell 的返回结果。
+它不是只返回一段文字，而是返回结构化对象。
+```
+
+里面有：
+
+```text
+goal = 用户原始目标
+route = GoalRouter 的判断结果
+run = AgentRuntime 创建出来的 AgentRun；如果目标不支持，就不会有 run
+```
+
+为什么要这样做？
+
+```text
+CLI 可以打印 Route 和 Run。
+API 可以把 route 和 run 一起返回给前端。
+测试可以检查 intent、status、action_ids。
+以后增加订单、退款、报告等能力时，可以继续扩展 route。
+```
+
+### `GoalRouter.route`：怎么判断目标
+
+```python
+def route(self, goal: str) -> GoalRoute:
+    cleaned_goal = goal.strip()
+    if not cleaned_goal:
+        return GoalRoute(intent="unknown", supported=False, reason="目标不能为空。")
+
+    inventory_keywords = ("库存", "补货", "断货", "SKU", "sku", "巡检")
+    if any(keyword in cleaned_goal for keyword in inventory_keywords):
+        return GoalRoute(
+            intent="inventory_check",
+            supported=True,
+            reason="识别为库存巡检目标。",
+        )
+```
+
+意思是：
+
+```text
+cleaned_goal = 去掉前后空格后的目标
+inventory_keywords = 当前认为属于库存巡检的关键词
+any(...) = 只要命中一个关键词，就认为是库存巡检目标
+```
+
+当前它是规则版，不是 LLM 版。
+
+这意味着：
+
+```text
+稳定、可测试、不会乱猜。
+但也不聪明，只能识别已经写进去的关键词。
+```
+
+### `AgentShell.run`：真正的统一入口
+
+```python
+def run(self, goal: str) -> AgentShellResult:
+    route = self.router.route(goal)
+    if not route.supported:
+        raise ValueError(f"暂不支持目标：{goal}。{route.reason}")
+
+    run = AgentRuntime(db_path=self.db_path, trace_path=self.trace_path).start_run(goal=goal)
+    return AgentShellResult(goal=goal, route=route, run=run)
+```
+
+意思是：
+
+```text
+先拿目标去问 GoalRouter。
+如果不支持，就直接报错。
+如果支持，就交给 AgentRuntime 创建 AgentRun。
+最后把 goal、route、run 一起返回。
+```
+
+这段代码的重点是：
+
+```text
+AgentShell 不判断库存风险。
+AgentShell 只判断目标该不该进入库存巡检链路。
+真正的库存观察、风险检测、动作计划和审批暂停，仍然由 AgentRuntime 负责。
+```
+
+一句话总结：
+
+```text
+shell.py = 当前 Agent 的前门。
+它让用户和外部系统不再直接碰 Runtime，而是先把目标交给 Agent。
+```
+
+---
+
 ## 13. `runtime.py`：新版 AgentRun 怎么暂停和恢复
 
 文件路径：
@@ -4058,7 +4273,7 @@ ecommerce_ops_agent/api.py
 
 ```text
 它不是新的业务逻辑。
-它只是把 AgentRuntime、AgentWorker、Inbox 和任务函数包装成 HTTP API。
+它只是把 AgentShell、AgentRuntime、AgentWorker、Inbox 和任务函数包装成 HTTP API。
 ```
 
 入口是：
@@ -4114,6 +4329,9 @@ x_agent_token = HTTP 请求头 X-Agent-Token 传进来的值
 ### 请求对象
 
 ```python
+class RunAgentRequest(BaseModel):
+    goal: str
+
 class CreateRunRequest(BaseModel):
     goal: str
 
@@ -4128,6 +4346,7 @@ class ApproveRunRequest(BaseModel):
 意思是：
 
 ```text
+POST /agent/run 需要 JSON 里有 goal，会先走 AgentShell。
 POST /agent/runs 需要 JSON 里有 goal。
 POST /agent/runs/trigger 可以不传 JSON；传的话可以覆盖 goal 或 force。
 POST /agent/runs/{run_id}/approve 需要 JSON 里有 action_id。
@@ -4168,6 +4387,27 @@ ready 不只是说程序活着。
 这里的 `_auth` 没有在函数体里使用。
 它的作用是让 FastAPI 先执行 `require_auth`。
 所以配置了 api_token 后，调用 `/ready` 也要带 `X-Agent-Token`。
+
+### `/agent/run`：统一 Agent 入口
+
+```python
+@app.post("/agent/run")
+def run_agent(request: RunAgentRequest, _auth: None = Depends(require_auth)) -> dict:
+    return AgentShell(db_path=db_path, trace_path=trace_path).run(request.goal).model_dump()
+```
+
+意思是：
+
+```text
+收到 HTTP 请求。
+取出 request.goal。
+先交给 AgentShell。
+AgentShell 先让 GoalRouter 判断目标。
+如果目标支持，再调用 AgentRuntime.start_run。
+最后把 route 和 run 一起返回。
+```
+
+这和 CLI 的 `agent "检查库存并提出补货建议"` 是同一条链路。
 
 ### `/agent/runs`：创建一次运行
 
@@ -4500,7 +4740,7 @@ api.py = 把 CLI 能做的 AgentRun 和任务处理能力，
 包装成外部系统可以调用的 HTTP 路由。
 
 它不新增决策逻辑。
-真正的业务仍在 AgentRuntime 和 app.py。
+真正的业务仍在 AgentShell、AgentRuntime 和 app.py。
 ```
 
 ### `serve` 和 `api.py` 的关系
@@ -4592,7 +4832,7 @@ AgentScheduler 不负责判断库存风险，也不负责执行补货工具。
 ```text
 enabled = 是否启用自动调度
 interval_seconds = 每隔多少秒检查一次
-goal = 触发 AgentRuntime 时使用的目标
+goal = 触发 AgentShell 时使用的目标
 next_run_at = 下次应该运行的时间
 last_run_at = 上次运行的时间
 ```
@@ -4610,7 +4850,8 @@ AgentScheduler = Agent 的调度控制面。
 
 ```text
 AgentWorker 不负责判断库存风险。
-它负责“什么时候触发一次 AgentRuntime”。
+它负责“什么时候触发一次 AgentShell”。
+AgentShell 再决定目标能不能进入 AgentRuntime。
 同时它会记录这次触发的 job，防止并发触发，并在跳过或失败时留下原因。
 ```
 
@@ -4623,10 +4864,11 @@ AgentWorker 不负责判断库存风险。
 4. 如果拿不到锁，就把 job 标记为 skipped
 5. 如果拿到锁，就查看 Inbox
 6. 如果已有等待审批 Run 且没有 force，就把 job 标记为 skipped
-7. 如果可以触发，就调用 AgentRuntime.start_run
-8. 触发成功后，把 job 标记为 completed
-9. 如果中途报错，把 job 标记为 failed
-10. finally 里释放运行锁
+7. 如果可以触发，就调用 AgentShell.run
+8. AgentShell 再调用 AgentRuntime.start_run
+9. 触发成功后，把 job 标记为 completed
+10. 如果中途报错，把 job 标记为 failed
+11. finally 里释放运行锁
 ```
 
 入口大概是：
@@ -4647,7 +4889,7 @@ def trigger_once(
 意思是：
 
 ```text
-goal = 本次后台触发要交给 AgentRuntime 的目标
+goal = 本次后台触发要交给 AgentShell 的目标
 force = 是否强制触发；true 时即使已有等待审批 Run 也继续触发
 trigger_type = 触发类型，manual 是普通触发，retry 是失败后重试
 max_retries = 最多允许重试几次
@@ -4735,10 +4977,11 @@ if existing_waiting_run_ids and not force:
 没有等待审批 Run = 可以创建新的 AgentRun
 ```
 
-第 92-109 行：真正触发 AgentRuntime
+第 92-109 行：真正触发 AgentShell
 
 ```python
-run = self.runtime.start_run(goal=goal)
+shell_result = AgentShell(db_path=self.db_path, trace_path=self.trace_path).run(goal=goal)
+run = shell_result.run
 self._finish_job(job_id=job_id, status="completed", run_id=run.run_id)
 return WorkerTriggerResult(
     triggered=True,
@@ -4751,8 +4994,9 @@ return WorkerTriggerResult(
 意思是：
 
 ```text
-真正创建 AgentRun 的还是 AgentRuntime。
-AgentWorker 只是负责触发，不负责判断风险、不负责执行工具。
+AgentWorker 触发的是 AgentShell。
+AgentShell 先判断目标，再调用 AgentRuntime 创建 AgentRun。
+AgentWorker 不负责判断风险，也不负责执行工具。
 ```
 
 第 110-118 行：失败记录和释放锁
@@ -4883,47 +5127,50 @@ Inbox = Agent 的待办中心。
 2. 第 2 节：cli.py
    先知道命令从哪里进来。
 
-3. 第 13 节：agent/runtime.py
+3. 新增 shell.py
+   看懂 AgentShell 和 GoalRouter，理解目标怎么先被路由。
+
+4. 第 13 节：agent/runtime.py
    看懂 AgentRunStatus、start_run、get_run、get_events、approve_run。
    这是当前最像 Agent 运行时的文件。
 
-4. 第 14 节：api.py
-   看懂 API 怎么复用 AgentRuntime，token 怎么检查，审计字段怎么传，以及 serve 怎么启动本地服务。
+5. 第 14 节：api.py
+   看懂 API 怎么复用 AgentShell 和 AgentRuntime，token 怎么检查，审计字段怎么传，以及 serve 怎么启动本地服务。
 
-5. 第 15 节：scheduler.py / worker.py / inbox.py
+6. 第 15 节：scheduler.py / worker.py / inbox.py
    看懂调度器、后台触发、job 记录、运行锁、失败重试和待处理中心。
 
-6. 第 3 节：app.py
+7. 第 3 节：app.py
    看懂 tick、approve、explain 三条传统命令主线。
 
-7. 第 4 节：schemas.py
+8. 第 4 节：schemas.py
    看懂 Alert、ActionProposal、InventoryExplanation。
 
-8. 第 5 节：data_gateway.py
+9. 第 5 节：data_gateway.py
    看懂 context 是怎么来的。
 
-9. 第 6 节：inventory_risk.py
+10. 第 6 节：inventory_risk.py
    看懂 Alert 是怎么生成的。
 
-10. 第 7 节：planner.py
+11. 第 7 节：planner.py
    看懂 ActionProposal 是怎么生成的。
 
-11. 第 8 节：intent_router.py
+12. 第 8 节：intent_router.py
    看懂 ask 问题怎么被分到 explain、tick、report。
 
-12. 第 9 节：llm/client.py / llm/prompts.py
+13. 第 9 节：llm/client.py / llm/prompts.py
    看懂 LLM 为什么只能润色文字，不能改变业务判断。
 
-13. 第 10 节：policy.py
+14. 第 10 节：policy.py
    看懂为什么必须 approve。
 
-14. 第 11 节：explainer.py
+15. 第 11 节：explainer.py
    看懂 explain 为什么和 tick 不矛盾。
 
-15. 第 12 节：registry.py / ops_tasks.py
+16. 第 12 节：registry.py / ops_tasks.py
    看懂 approve 或 run-approve 后到底哪里写数据库。
 
-16. 回到第 3 节 app.py 的 list_tasks / complete_task / cancel_task
+17. 回到第 3 节 app.py 的 list_tasks / complete_task / cancel_task
    看懂任务如何从 pending 变成 completed 或 cancelled。
 ```
 

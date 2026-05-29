@@ -7,6 +7,7 @@ from sqlmodel import select
 from ecommerce_ops_agent.agent.inbox import get_agent_inbox
 from ecommerce_ops_agent.agent.runtime import AgentRuntime
 from ecommerce_ops_agent.agent.scheduler import AgentScheduler
+from ecommerce_ops_agent.agent.shell import AgentShell
 from ecommerce_ops_agent.agent.worker import AgentWorker, DEFAULT_WORKER_GOAL
 from ecommerce_ops_agent.app import (
     cancel_task,
@@ -18,6 +19,10 @@ from ecommerce_ops_agent.data.models import WorkerJobRecord
 
 
 class CreateRunRequest(BaseModel):
+    goal: str
+
+
+class RunAgentRequest(BaseModel):
     goal: str
 
 
@@ -68,6 +73,13 @@ def create_api_app(db_path: Path, trace_path: Path, api_token: str | None = None
         except Exception as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         return {"status": "ready", "database": "ok", "config": "ok"}
+
+    @app.post("/agent/run")
+    def run_agent(request: RunAgentRequest, _auth: None = Depends(require_auth)) -> dict:
+        try:
+            return AgentShell(db_path=db_path, trace_path=trace_path).run(request.goal).model_dump()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/agent/runs")
     def create_run(request: CreateRunRequest, _auth: None = Depends(require_auth)) -> dict:

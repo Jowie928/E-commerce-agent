@@ -8,6 +8,7 @@ from sqlmodel import select
 
 from ecommerce_ops_agent.agent.inbox import get_agent_inbox
 from ecommerce_ops_agent.agent.runtime import AgentRunView, AgentRuntime
+from ecommerce_ops_agent.agent.shell import AgentShell
 from ecommerce_ops_agent.data.database import get_session
 from ecommerce_ops_agent.data.models import WorkerJobRecord, WorkerLockRecord, utc_now
 from ecommerce_ops_agent.observability.trace import TraceLogger
@@ -27,7 +28,7 @@ class WorkerTriggerResult(BaseModel):
 
 
 class AgentWorker:
-    """后台工作器：按固定规则触发 AgentRuntime。"""
+    """后台工作器：按固定规则触发 AgentShell。"""
 
     def __init__(self, db_path: Path, trace_path: Path) -> None:
         self.db_path = db_path
@@ -89,7 +90,12 @@ class AgentWorker:
                     lock_acquired=True,
                 )
 
-            run = self.runtime.start_run(goal=goal)
+            shell_result = AgentShell(db_path=self.db_path, trace_path=self.trace_path).run(
+                goal=goal
+            )
+            run = shell_result.run
+            if run is None:
+                raise ValueError("AgentShell 未返回 AgentRun")
             self._finish_job(job_id=job_id, status="completed", run_id=run.run_id)
             self.trace.write(
                 "agent_worker_triggered",

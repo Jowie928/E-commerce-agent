@@ -10,6 +10,7 @@ from sqlmodel import select
 from ecommerce_ops_agent.agent.inbox import get_agent_inbox
 from ecommerce_ops_agent.agent.runtime import AgentRuntime
 from ecommerce_ops_agent.agent.scheduler import AgentScheduler
+from ecommerce_ops_agent.agent.shell import AgentShell
 from ecommerce_ops_agent.agent.worker import AgentWorker
 from ecommerce_ops_agent.api import create_api_app
 from ecommerce_ops_agent.app import (
@@ -149,6 +150,28 @@ def demo(
     _print_run(run)
     if run.status == "waiting_for_approval" and run.action_ids:
         console.print("Next: python -m ecommerce_ops_agent.cli approve-latest")
+
+
+@app.command("agent")
+def agent(
+    goal: str,
+    db_path: Path | None = None,
+    trace_path: Path | None = None,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    local_config_path: Path = DEFAULT_LOCAL_CONFIG_PATH,
+) -> None:
+    """把自然语言目标交给 Agent，由 Agent 选择当前支持的执行链路。"""
+    config = _load_config(config_path, local_config_path)
+    db_path = db_path or config.database.path
+    trace_path = trace_path or config.trace.path
+    try:
+        result = AgentShell(db_path=db_path, trace_path=trace_path).run(goal)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    console.print(f"Route: {result.route.intent}")
+    console.print(result.route.reason)
+    if result.run is not None:
+        _print_run(result.run)
 
 
 @app.command()

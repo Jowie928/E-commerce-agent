@@ -10,13 +10,14 @@
 
 ## 3. workflow-first 是什么意思
 
-workflow-first 指业务流程由代码控制，而不是让模型自由决定下一步。旧的直接命令会走 `run_tick`：读取数据、检测风险、生成计划、检查 guardrail、写 trace。新版 `AgentRuntime` 会把同一条链路记录成一次 AgentRun：观察库存、检测风险、生成计划、检查安全护栏、等待审批、审批后恢复执行工具。当前 LLM 只接在解释、问答和报告文本层，不负责判断风险、生成补货数量、绕过审批或直接调用写工具。
+workflow-first 指业务流程由代码控制，而不是让模型自由决定下一步。当前统一入口会先走 `AgentShell`（Agent 统一入口），再由 `GoalRouter`（目标路由器）判断这个目标是不是当前支持的库存巡检目标。旧的直接命令会走 `run_tick`：读取数据、检测风险、生成计划、检查 guardrail、写 trace。新版 `AgentRuntime` 会把同一条链路记录成一次 AgentRun：观察库存、检测风险、生成计划、检查安全护栏、等待审批、审批后恢复执行工具。当前 LLM 只接在解释、问答和报告文本层，不负责判断风险、生成补货数量、绕过审批或直接调用写工具。
 
 ## 4. Harness 有哪些组件
 
-- CLI: `ecommerce_ops_agent/cli.py`，提供 demo、status、events、trigger、inbox、approve-latest、serve、worker、retry-job 等简洁试用、后台触发、服务启动和失败重试命令；`serve --with-worker` 可以启动 API 的同时启动后台调度器。也保留 seed、tick、explain、ask、report、run-goal、run-status、run-approve、approve、tasks、complete、cancel、reject、eval、trace-summary 等显式调试命令。
+- CLI: `ecommerce_ops_agent/cli.py`，提供 `agent GOAL`、demo、status、events、trigger、inbox、approve-latest、serve、worker、retry-job 等简洁试用、后台触发、服务启动和失败重试命令；`serve --with-worker` 可以启动 API 的同时启动后台调度器。也保留 seed、tick、explain、ask、report、run-goal、run-status、run-approve、approve、tasks、complete、cancel、reject、eval、trace-summary 等显式调试命令。
+- Agent Shell: `ecommerce_ops_agent/agent/shell.py`，作为统一 Agent 入口，先判断目标意图，再把支持的目标交给 Runtime。
 - Agent Runtime: `ecommerce_ops_agent/agent/runtime.py`，把一次目标执行保存为可暂停、可恢复的 AgentRun。
-- Agent Worker: `ecommerce_ops_agent/agent/worker.py`，按规则触发 AgentRuntime，默认已有待审批 Run 时跳过，避免重复生成建议，并记录 worker job、运行锁和失败重试关系。
+- Agent Worker: `ecommerce_ops_agent/agent/worker.py`，按规则触发 AgentShell，默认已有待审批 Run 时跳过，避免重复生成建议，并记录 worker job、运行锁和失败重试关系。
 - Agent Scheduler: `ecommerce_ops_agent/agent/scheduler.py`，保存调度状态，决定什么时候调用 AgentWorker。
 - Inbox: `ecommerce_ops_agent/agent/inbox.py`，汇总等待审批的 AgentRun 和 pending OpsTask。
 - API: `ecommerce_ops_agent/api.py`，提供 FastAPI 路由，让外部系统创建运行、查看运行、审批运行和处理任务。
@@ -28,8 +29,10 @@ workflow-first 指业务流程由代码控制，而不是让模型自由决定�
 ## 5. 核心组件职责
 
 - DataGateway: 只读业务上下文入口，屏蔽 SQL 查询细节。
+- AgentShell: 当前最外层 Agent 入口。它接收 goal（目标），调用 GoalRouter 判断是否支持，再把库存巡检目标交给 AgentRuntime。
+- GoalRouter: 目标路由器。当前只支持库存巡检类目标，例如库存、补货、断货、SKU、巡检。其它目标会明确拒绝，避免把退款、订单等目标错误地跑成库存巡检。
 - AgentRuntime: 当前真正接近 agent loop 的核心。它接收 goal（目标），按固定步骤观察、检测、计划、检查、暂停等待审批，并在人工批准后恢复执行工具。
-- AgentWorker: 当前最小后台触发器。它可以由 CLI `trigger` 手动触发，也可以由 CLI `worker` 按间隔循环触发。它不直接执行工具，只产生 AgentRun。每次触发会写 `WorkerJobRecord`，抢 `WorkerLockRecord`，失败后可通过 `retry-job` 或 API retry 创建新重试 job。
+- AgentWorker: 当前最小后台触发器。它可以由 CLI `trigger` 手动触发，也可以由 CLI `worker` 按间隔循环触发。它不直接执行工具，只调用 AgentShell 产生 AgentRun。每次触发会写 `WorkerJobRecord`，抢 `WorkerLockRecord`，失败后可通过 `retry-job` 或 API retry 创建新重试 job。
 - AgentScheduler: 当前最小调度控制面。它读取 `AgentScheduleRecord`，如果 enabled=true 且 next_run_at 到期，就调用 `AgentWorker.trigger_once`。它也支持 pause、resume、run-now。
 - Inbox: 当前最小待办中心。它回答“现在有哪些 Run 等人审批，哪些任务还 pending”。
 - AgentScheduleRecord: Agent 调度记录，保存 enabled、interval_seconds、goal、next_run_at、last_run_at。
@@ -50,7 +53,7 @@ workflow-first 指业务流程由代码控制，而不是让模型自由决定�
 - Guardrail: 检查 action 是否在白名单中，以及是否必须人工审批。
 - ToolRegistry: 只执行注册过的工具，当前工具是创建补货 OpsTask。
 - Task lifecycle: `list_tasks`、`complete_task`、`cancel_task` 负责本地任务查看、完成和取消。
-- FastAPI API: 当前提供 `/health`、`/ready`、`/agent/runs`、`/agent/runs/trigger`、`/agent/runs/latest`、`/agent/inbox`、`/agent/schedule`、`/agent/schedule/pause`、`/agent/schedule/resume`、`/agent/schedule/run-now`、`/agent/worker/status`、`/agent/worker/jobs`、`/agent/worker/jobs/{job_id}/retry`、`/agent/runs/{run_id}`、`/agent/runs/{run_id}/events`、`/agent/runs/{run_id}/approve`、`/tasks`、`/tasks/{task_id}/complete`、`/tasks/{task_id}/cancel`。
+- FastAPI API: 当前提供 `/health`、`/ready`、`/agent/run`、`/agent/runs`、`/agent/runs/trigger`、`/agent/runs/latest`、`/agent/inbox`、`/agent/schedule`、`/agent/schedule/pause`、`/agent/schedule/resume`、`/agent/schedule/run-now`、`/agent/worker/status`、`/agent/worker/jobs`、`/agent/worker/jobs/{job_id}/retry`、`/agent/runs/{run_id}`、`/agent/runs/{run_id}/events`、`/agent/runs/{run_id}/approve`、`/tasks`、`/tasks/{task_id}/complete`、`/tasks/{task_id}/cancel`。
 - TraceLogger: 记录 tick、guardrail、approval、worker trigger 等运行事件，方便复盘。
 - Audit logger: `record_audit_event` 会写结构化审计事件，包括 actor（操作者）、source（来源）、request_id（请求编号）和 target_ref（目标对象）。
 - EvalRunner: 用固定 demo 场景验证 Agent 能发现风险、生成动作、解释原因、回答 ask、生成 report、记录 reject。
@@ -117,7 +120,7 @@ ToolRegistry
 - MCP: 把现有工具包装成 MCP server，但仍保留白名单和审批。
 - API server: 当前已有 FastAPI app factory、`serve` 启动命令、本地 token 鉴权、ready 检查、schedule 控制接口和审计字段，后续可以补充前端调用示例、角色权限、限流和部署配置。
 - Worker: 当前是单进程本地 worker，已有 job 记录、本地运行锁、失败重试入口和持久化调度状态；后续可以补生产队列、分布式锁和自动 retry 策略。
-- Runtime policy: 让 `AgentRuntime` 支持更多 goal 类型，而不是现在只跑库存巡检链路。
+- Runtime policy: 让 `GoalRouter` 和 `AgentRuntime` 支持更多 goal 类型，而不是现在只跑库存巡检链路。
 - Reflection: 读取 trace 和 eval 结果，生成候选 memory，先进入 `pending_memory.md`。
 - 订单: 增加履约异常 detector 和订单上下文 gateway。
 - 退款: 增加退款/退货风险 detector，但默认只建议、不执行。

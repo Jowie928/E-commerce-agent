@@ -288,6 +288,30 @@ def test_cli_agent_run_status_and_approve_commands(tmp_path):
     assert "completed" in approve_result.stdout
 
 
+def test_cli_agent_command_runs_shell(tmp_path):
+    db_path = tmp_path / "agent.db"
+    trace_path = tmp_path / "agent-trace.jsonl"
+    init_db(db_path)
+    seed_demo_data(db_path)
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "agent",
+            "检查库存并提出补货建议",
+            "--db-path",
+            str(db_path),
+            "--trace-path",
+            str(trace_path),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert "Route: inventory_check" in result.stdout
+    assert "waiting_for_approval" in result.stdout
+    assert "ACT-RESTOCK-SKU-A" in result.stdout
+
+
 def test_cli_demo_status_and_approve_latest_simplify_trial_flow(tmp_path):
     db_path = tmp_path / "simple.db"
     trace_path = tmp_path / "simple-trace.jsonl"

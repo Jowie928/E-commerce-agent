@@ -9,12 +9,13 @@ CLI（命令行界面）：你在终端里输入命令。
 API（外部接口）：别的程序通过 HTTP 路由调用 Agent。
 ```
 
-新版新增的核心是 `AgentRuntime`。它不是只打印一次命令结果，而是把一次目标执行保存成 AgentRun（Agent 运行），并记录每个步骤。
+新版新增的核心是 `AgentShell` 和 `AgentRuntime`。`AgentShell` 是 Agent 统一入口，先接收自然语言目标；`GoalRouter` 是目标路由器，判断目标属于哪种能力；`AgentRuntime` 不是只打印一次命令结果，而是把一次目标执行保存成 AgentRun（Agent 运行），并记录每个步骤。
 
 如果只是试用，最短流程是：
 
 ```powershell
-python -m ecommerce_ops_agent.cli demo
+python -m ecommerce_ops_agent.cli seed
+python -m ecommerce_ops_agent.cli agent "检查库存并提出补货建议"
 python -m ecommerce_ops_agent.cli status
 python -m ecommerce_ops_agent.cli events
 python -m ecommerce_ops_agent.cli approve-latest
@@ -24,7 +25,8 @@ python -m ecommerce_ops_agent.cli tasks
 含义是：
 
 ```text
-demo = 准备演示数据，并创建一次 AgentRun
+seed = 准备演示数据
+agent = 把目标交给 AgentShell，由它选择当前支持的执行链路
 status = 查看最近一次 AgentRun
 events = 查看最近一次 AgentRun 的运行事件流
 approve-latest = 批准最近一次待审批动作
@@ -76,6 +78,37 @@ CLI 参数 > 环境变量 > config/agent.local.yaml > config/agent.yaml > 代码
 涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/data/seed.py`、`ecommerce_ops_agent/agent/runtime.py`。
 
 为什么这样设计：它是给人试用的简洁入口，不要求你先理解 `db_path`、`trace_path`、`RUN_ID` 和 `ACTION_ID`。
+
+## agent GOAL
+
+用户看到什么：CLI 输出 Route（路由结果）、AgentRun 的 Run ID、状态、动作建议和步骤表。
+
+系统内部做什么：`agent` 命令先调用 `AgentShell.run(goal)`。`AgentShell` 会把目标交给 `GoalRouter.route(goal)` 判断。如果目标里包含库存、补货、断货、SKU 或巡检，就识别成 `inventory_check`（库存巡检），再调用 `AgentRuntime.start_run(goal)` 创建一次 AgentRun。如果目标不支持，例如退款，会直接报错，不会错误地创建库存巡检 Run。
+
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/shell.py`、`ecommerce_ops_agent/agent/runtime.py`。
+
+为什么这样设计：这一步让项目更像真正 Agent。你不再直接调用某个内部运行器，而是先把“我要做什么”交给 Agent，再由 Agent 判断当前会不会做、该走哪条链路。
+
+示例：
+
+```powershell
+python -m ecommerce_ops_agent.cli agent "检查库存并提出补货建议"
+```
+
+内部顺序：
+
+```text
+agent 命令
+  -> AgentShell.run（Agent 统一入口）
+      -> GoalRouter.route（目标路由器）
+          -> intent = inventory_check（识别为库存巡检）
+      -> AgentRuntime.start_run（创建一次 AgentRun）
+          -> observe_inventory（观察库存）
+          -> detect_risk（检测风险）
+          -> plan_action（生成动作建议）
+          -> check_guardrail（安全检查）
+          -> wait_for_approval（暂停等待审批）
+```
 
 ## agent tick
 
@@ -196,9 +229,9 @@ python -m ecommerce_ops_agent.cli run-approve RUN-xxxxxxxxxxxx ACT-RESTOCK-SKU-A
 
 用户看到什么：CLI 输出一次由后台工作器触发出来的 AgentRun。如果已经有 AgentRun 停在 `waiting_for_approval`，默认会提示跳过，不重复生成同样的待审批建议。
 
-系统内部做什么：`trigger` 读取配置里的 `worker.goal`，创建 `AgentWorker(db_path, trace_path)`，然后调用 `trigger_once()`。`AgentWorker` 会先创建一条 `WorkerJobRecord`（worker job，后台任务运行记录），再抢一把 `WorkerLockRecord`（worker lock，运行锁）。如果锁已存在，说明可能已有 worker 在跑，本轮跳过；如果已有等待审批的 Run，也会跳过；如果都没有，就调用 `AgentRuntime.start_run` 创建新的 Run。
+系统内部做什么：`trigger` 读取配置里的 `worker.goal`，创建 `AgentWorker(db_path, trace_path)`，然后调用 `trigger_once()`。`AgentWorker` 会先创建一条 `WorkerJobRecord`（worker job，后台任务运行记录），再抢一把 `WorkerLockRecord`（worker lock，运行锁）。如果锁已存在，说明可能已有 worker 在跑，本轮跳过；如果已有等待审批的 Run，也会跳过；如果都没有，就调用 `AgentShell.run(goal)`，再由 `AgentRuntime.start_run` 创建新的 Run。
 
-涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/worker.py`、`ecommerce_ops_agent/agent/inbox.py`、`ecommerce_ops_agent/agent/runtime.py`。
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/worker.py`、`ecommerce_ops_agent/agent/shell.py`、`ecommerce_ops_agent/agent/inbox.py`、`ecommerce_ops_agent/agent/runtime.py`。
 
 为什么这样设计：这一步让 Agent 不再只靠人手动 `run-goal`。后台工作器可以按规则产生待审批事项，但仍然不会越过人工审批。job 记录让你知道每次后台触发是 completed（完成）、skipped（跳过）还是 failed（失败）；运行锁避免同一个本地 worker 同时触发两轮。
 
@@ -417,6 +450,7 @@ API 是 Application Programming Interface（应用程序接口），这里指 Fa
 ```text
 GET  /health
 GET  /ready
+POST /agent/run
 POST /agent/runs
 POST /agent/runs/trigger
 GET  /agent/runs/latest
@@ -440,6 +474,11 @@ POST /tasks/{task_id}/cancel
 API 内部做什么：
 
 ```text
+POST /agent/run
+  -> AgentShell.run
+      -> GoalRouter.route
+      -> AgentRuntime.start_run
+
 POST /agent/runs
   -> AgentRuntime.start_run
 
@@ -498,6 +537,6 @@ POST /tasks/{task_id}/cancel
   -> cancel_task，并写 AuditLogRecord
 ```
 
-涉及代码文件：`ecommerce_ops_agent/api.py`、`ecommerce_ops_agent/agent/runtime.py`、`ecommerce_ops_agent/agent/scheduler.py`、`ecommerce_ops_agent/agent/worker.py`、`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/observability/audit.py`。
+涉及代码文件：`ecommerce_ops_agent/api.py`、`ecommerce_ops_agent/agent/shell.py`、`ecommerce_ops_agent/agent/runtime.py`、`ecommerce_ops_agent/agent/scheduler.py`、`ecommerce_ops_agent/agent/worker.py`、`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/observability/audit.py`。
 
 当前注意点：API 已有启动命令、自动化测试、本地 token 鉴权和审计日志。它仍然不是完整生产权限体系：还没有用户登录、角色权限、限流、HTTPS 部署配置和数据库迁移。
