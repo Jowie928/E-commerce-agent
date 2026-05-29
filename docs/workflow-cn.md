@@ -31,6 +31,24 @@ approve-latest = 批准最近一次待审批动作
 tasks = 查看审批后创建的运营任务
 ```
 
+如果想试“后台触发”版本，流程是：
+
+```powershell
+python -m ecommerce_ops_agent.cli seed
+python -m ecommerce_ops_agent.cli trigger
+python -m ecommerce_ops_agent.cli inbox
+python -m ecommerce_ops_agent.cli approve-latest
+python -m ecommerce_ops_agent.cli inbox
+```
+
+含义是：
+
+```text
+trigger = 后台工作器手动触发一次检查
+inbox = 查看等待审批的 AgentRun 和 pending 任务
+approve-latest = 批准最近一次待审批动作
+```
+
 默认配置文件是 `config/agent.yaml`。本机私密配置可以写到 `config/agent.local.yaml`，这个文件会被 `.gitignore` 忽略，适合保存 API key。
 
 配置优先级：
@@ -174,6 +192,52 @@ python -m ecommerce_ops_agent.cli run-approve RUN-xxxxxxxxxxxx ACT-RESTOCK-SKU-A
 
 为什么这样设计：试用时不需要手动复制 Run ID 和 Action ID。它默认批准最近一次待审批动作，所以仍然保留了“人工明确批准”这个步骤。
 
+## agent trigger
+
+用户看到什么：CLI 输出一次由后台工作器触发出来的 AgentRun。如果已经有 AgentRun 停在 `waiting_for_approval`，默认会提示跳过，不重复生成同样的待审批建议。
+
+系统内部做什么：`trigger` 读取配置里的 `worker.goal`，创建 `AgentWorker(db_path, trace_path)`，然后调用 `trigger_once()`。`AgentWorker` 会先查 `Inbox`，如果已有等待审批的 Run，就写入 `agent_worker_skipped` trace 并返回；如果没有，就调用 `AgentRuntime.start_run` 创建新的 Run。
+
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/worker.py`、`ecommerce_ops_agent/agent/inbox.py`、`ecommerce_ops_agent/agent/runtime.py`。
+
+为什么这样设计：这一步让 Agent 不再只靠人手动 `run-goal`。后台工作器可以按规则产生待审批事项，但仍然不会越过人工审批。
+
+示例：
+
+```powershell
+python -m ecommerce_ops_agent.cli trigger
+python -m ecommerce_ops_agent.cli trigger --force
+```
+
+`--force` 的意思是即使已有等待审批 Run，也强制再触发一次。普通试用不建议加。
+
+## agent inbox
+
+用户看到什么：CLI 输出当前待处理中心，包括等待审批的 AgentRun、等待审批的 action 数量，以及 pending OpsTask 数量。
+
+系统内部做什么：`get_agent_inbox(db_path)` 查询 `AgentRunRecord` 里状态为 `waiting_for_approval` 的运行，再查询 `OpsTask` 里状态为 `pending` 的任务，组装成 `AgentInboxView`。
+
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/inbox.py`、`ecommerce_ops_agent/data/models.py`。
+
+为什么这样设计：以前你要分别看 `status/events/tasks`。`inbox` 把“现在需要人处理什么”集中到一个入口，后续前端也可以直接做成待办面板。
+
+## agent worker
+
+用户看到什么：CLI 显示 worker 启动，并按间隔触发检查。本地试用时建议加 `--max-cycles`，避免命令一直运行。
+
+系统内部做什么：`worker` 按 `worker.interval_seconds` 循环调用 `AgentWorker.trigger_once()`。每一轮仍然遵守同样的规则：已有等待审批 Run 时默认跳过，不重复生成建议。
+
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/agent/worker.py`、`ecommerce_ops_agent/config.py`。
+
+为什么这样设计：这是从“手动命令触发”走向“后台 Agent 自己产生待办”的最小版本。它还不是生产队列，也没有分布式锁。
+
+示例：
+
+```powershell
+python -m ecommerce_ops_agent.cli worker --max-cycles 1
+python -m ecommerce_ops_agent.cli worker --interval-seconds 300
+```
+
 ## agent serve
 
 用户看到什么：CLI 显示 API server 启动地址，默认是 `http://127.0.0.1:8000`。
@@ -296,6 +360,9 @@ API 是 Application Programming Interface（应用程序接口），这里指 Fa
 ```text
 GET  /health
 POST /agent/runs
+POST /agent/runs/trigger
+GET  /agent/runs/latest
+GET  /agent/inbox
 GET  /agent/runs/{run_id}
 GET  /agent/runs/{run_id}/events
 POST /agent/runs/{run_id}/approve
@@ -309,6 +376,15 @@ API 内部做什么：
 ```text
 POST /agent/runs
   -> AgentRuntime.start_run
+
+POST /agent/runs/trigger
+  -> AgentWorker.trigger_once
+
+GET /agent/runs/latest
+  -> AgentRuntime.get_latest_run
+
+GET /agent/inbox
+  -> get_agent_inbox
 
 GET /agent/runs/{run_id}
   -> AgentRuntime.get_run

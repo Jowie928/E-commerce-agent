@@ -14,8 +14,10 @@ workflow-first 指业务流程由代码控制，而不是让模型自由决定�
 
 ## 4. Harness 有哪些组件
 
-- CLI: `ecommerce_ops_agent/cli.py`，提供 demo、status、events、approve-latest、serve 等简洁试用和服务启动命令，也保留 seed、tick、explain、ask、report、run-goal、run-status、run-approve、approve、tasks、complete、cancel、reject、eval、trace-summary 等显式调试命令。
+- CLI: `ecommerce_ops_agent/cli.py`，提供 demo、status、events、trigger、inbox、approve-latest、serve、worker 等简洁试用、后台触发和服务启动命令，也保留 seed、tick、explain、ask、report、run-goal、run-status、run-approve、approve、tasks、complete、cancel、reject、eval、trace-summary 等显式调试命令。
 - Agent Runtime: `ecommerce_ops_agent/agent/runtime.py`，把一次目标执行保存为可暂停、可恢复的 AgentRun。
+- Agent Worker: `ecommerce_ops_agent/agent/worker.py`，按规则触发 AgentRuntime，默认已有待审批 Run 时跳过，避免重复生成建议。
+- Inbox: `ecommerce_ops_agent/agent/inbox.py`，汇总等待审批的 AgentRun 和 pending OpsTask。
 - API: `ecommerce_ops_agent/api.py`，提供 FastAPI 路由，让外部系统创建运行、查看运行、审批运行和处理任务。
 - App workflow: `ecommerce_ops_agent/app.py`，串联主动扫描、解释、问答、报告和传统审批流程。
 - Data layer: `ecommerce_ops_agent/data/`，定义 SQLite 模型、初始化和 demo seed。
@@ -26,6 +28,8 @@ workflow-first 指业务流程由代码控制，而不是让模型自由决定�
 
 - DataGateway: 只读业务上下文入口，屏蔽 SQL 查询细节。
 - AgentRuntime: 当前真正接近 agent loop 的核心。它接收 goal（目标），按固定步骤观察、检测、计划、检查、暂停等待审批，并在人工批准后恢复执行工具。
+- AgentWorker: 当前最小后台触发器。它可以由 CLI `trigger` 手动触发，也可以由 CLI `worker` 按间隔循环触发。它不直接执行工具，只产生 AgentRun。
+- Inbox: 当前最小待办中心。它回答“现在有哪些 Run 等人审批，哪些任务还 pending”。
 - AgentRun state machine: 用状态机约束运行迁移，当前主路径是 `created -> running -> waiting_for_approval -> approved -> executing -> completed`。
 - Runtime events: 把 `AgentRunStepRecord` 转成事件流，供 CLI `events` 和 API `/agent/runs/{run_id}/events` 展示。
 - Simple CLI: `demo` 会自动准备数据并创建 AgentRun；`status` 默认查看最近一次运行；`approve-latest` 默认批准最近一次等待审批的动作。
@@ -40,13 +44,13 @@ workflow-first 指业务流程由代码控制，而不是让模型自由决定�
 - Guardrail: 检查 action 是否在白名单中，以及是否必须人工审批。
 - ToolRegistry: 只执行注册过的工具，当前工具是创建补货 OpsTask。
 - Task lifecycle: `list_tasks`、`complete_task`、`cancel_task` 负责本地任务查看、完成和取消。
-- FastAPI API: 当前提供 `/health`、`/agent/runs`、`/agent/runs/{run_id}`、`/agent/runs/{run_id}/events`、`/agent/runs/{run_id}/approve`、`/tasks`、`/tasks/{task_id}/complete`、`/tasks/{task_id}/cancel`。
+- FastAPI API: 当前提供 `/health`、`/agent/runs`、`/agent/runs/trigger`、`/agent/runs/latest`、`/agent/inbox`、`/agent/runs/{run_id}`、`/agent/runs/{run_id}/events`、`/agent/runs/{run_id}/approve`、`/tasks`、`/tasks/{task_id}/complete`、`/tasks/{task_id}/cancel`。
 - TraceLogger: 记录 tick、guardrail、approval 等事件，方便复盘。
 - EvalRunner: 用固定 demo 场景验证 Agent 能发现风险、生成动作、解释原因、回答 ask、生成 report、记录 reject。
 
 ## 6. 当前 sandbox 怎么做
 
-当前版本的 sandbox 是轻量控制：写操作必须经过明确入口。`approve ACTION_ID` 会通过 `ToolRegistry` 执行白名单工具并写入 `OpsTask`；`run-approve RUN_ID ACTION_ID` 和 `approve-latest` 会恢复暂停的 AgentRun 并执行白名单工具；`complete TASK_ID` 和 `cancel TASK_ID` 只更新本地任务状态并记录人工处理结果；`reject ACTION_ID` 只写 `AgentDecision` 和 trace，不执行工具。`tick`、`explain`、`ask`、`report`、`demo`、`status`、`run-goal` 和 `run-status` 不直接创建运营任务，除非后续通过明确审批恢复执行。
+当前版本的 sandbox 是轻量控制：写操作必须经过明确入口。`approve ACTION_ID` 会通过 `ToolRegistry` 执行白名单工具并写入 `OpsTask`；`run-approve RUN_ID ACTION_ID` 和 `approve-latest` 会恢复暂停的 AgentRun 并执行白名单工具；`complete TASK_ID` 和 `cancel TASK_ID` 只更新本地任务状态并记录人工处理结果；`reject ACTION_ID` 只写 `AgentDecision` 和 trace，不执行工具。`tick`、`explain`、`ask`、`report`、`demo`、`status`、`events`、`trigger`、`inbox`、`worker`、`run-goal` 和 `run-status` 不直接创建运营任务，除非后续通过明确审批恢复执行。
 
 LLM 也在这个边界内：它只能改写人类可读文本。即使启用 `--llm`，结构化字段仍来自确定性代码，例如库存、日均销量、断货时间、供应缺口、建议补货量、供应商、已有任务状态、建议动作和审批状态。
 
@@ -100,6 +104,7 @@ ToolRegistry
 
 - MCP: 把现有工具包装成 MCP server，但仍保留白名单和审批。
 - API server: 当前已有 FastAPI app factory 和 `serve` 启动命令，后续可以补充鉴权和前端调用示例。
+- Worker: 当前是单进程本地 worker，后续可以补生产队列、分布式锁、失败重试和调度持久化。
 - Runtime policy: 让 `AgentRuntime` 支持更多 goal 类型，而不是现在只跑库存巡检链路。
 - Reflection: 读取 trace 和 eval 结果，生成候选 memory，先进入 `pending_memory.md`。
 - 订单: 增加履约异常 detector 和订单上下文 gateway。

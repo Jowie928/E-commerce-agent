@@ -16,6 +16,8 @@
   -> run-goal 创建一次可追踪 AgentRun
   -> AgentRun 自动观察、检测、计划、检查安全护栏
   -> 如果需要审批，就暂停在 waiting_for_approval
+  -> AgentWorker 可以手动或按间隔触发 AgentRun
+  -> Inbox 汇总等待审批的 Run 和 pending 任务
   -> run-approve 批准后恢复执行工具
   -> 生成带供应商和数量计算的补货建议
   -> 等你批准
@@ -49,6 +51,8 @@ API（外部接口）：后续前端或服务可以调用同一套 AgentRuntime�
 python -m ecommerce_ops_agent.cli demo
 python -m ecommerce_ops_agent.cli status
 python -m ecommerce_ops_agent.cli events
+python -m ecommerce_ops_agent.cli trigger
+python -m ecommerce_ops_agent.cli inbox
 python -m ecommerce_ops_agent.cli approve-latest
 python -m ecommerce_ops_agent.cli tasks
 python -m ecommerce_ops_agent.cli serve
@@ -84,6 +88,13 @@ demo（一键准备数据并创建 AgentRun）
   -> approve-latest（批准最近一次待审批动作）
   -> tasks（查看任务）
   -> serve（可选：启动本地 API 服务）
+
+后台触发链路：
+seed（生成假数据）
+  -> trigger（后台工作器触发一次检查）
+  -> inbox（查看等待审批和待处理任务）
+  -> approve-latest（批准最近一次待审批动作）
+  -> inbox（再次查看待办变化）
 
 调试链路：
 seed（生成假数据）
@@ -129,6 +140,11 @@ seed（生成假数据）
 | status_history | 状态历史 | 记录一次 AgentRun 从 created 到 completed 的状态变化 |
 | events | 事件命令 | 默认查看最近一次 AgentRun 的运行事件流 |
 | Runtime events | 运行事件流 | 把步骤记录转换成更像运行日志的事件列表 |
+| AgentWorker | Agent 后台工作器 | 手动或按间隔触发 AgentRun，默认不重复创建等待审批 Run |
+| Inbox | 待处理中心 | 汇总等待审批的 AgentRun 和 pending 任务 |
+| trigger | 触发命令 | 手动触发一次后台检查 |
+| worker | 后台循环命令 | 按间隔自动触发检查，本地试用可加 `--max-cycles` |
+| inbox | 待处理命令 | 查看当前需要人工处理的事项 |
 | demo | 演示命令 | 一键 seed 并创建一次 AgentRun |
 | status | 状态命令 | 默认查看最近一次 AgentRun |
 | serve | 服务启动命令 | 启动本地 FastAPI API server |
@@ -161,6 +177,11 @@ CLI（命令行入口） / API（外部接口）
   |      +--> ToolRegistry（工具注册表：审批后执行白名单工具）
   |      +--> Runtime Events（运行事件流：给 events 命令和 API 查看）
   |
+  +--> AgentWorker（后台工作器：trigger/worker/API trigger 使用）
+  |      |
+  |      +--> Inbox（待处理中心：检查是否已有等待审批 Run）
+  |      +--> AgentRuntime（真正创建 AgentRun）
+  |
   +--> App Workflow（应用工作流：tick/explain/ask/report/approve 使用）
          |
          +--> IntentRouter（意图路由器：判断 ask 问题要走哪个能力）
@@ -185,6 +206,8 @@ CLI（命令行入口） / API（外部接口）
 | CLI | 命令行入口 | `ecommerce_ops_agent/cli.py` |
 | API | 外部接口 | `ecommerce_ops_agent/api.py` |
 | AgentRuntime | Agent 运行时/调度核心 | `ecommerce_ops_agent/agent/runtime.py` |
+| AgentWorker | Agent 后台工作器 | `ecommerce_ops_agent/agent/worker.py` |
+| Inbox | 待处理中心 | `ecommerce_ops_agent/agent/inbox.py` |
 | App Workflow | 应用工作流/调度中心 | `ecommerce_ops_agent/app.py` |
 | Data Models | 数据模型 | `ecommerce_ops_agent/data/models.py` |
 | Database | 数据库初始化和连接 | `ecommerce_ops_agent/data/database.py` |
@@ -777,6 +800,9 @@ create_api_app(db_path, trace_path)
 ```text
 GET  /health
 POST /agent/runs
+POST /agent/runs/trigger
+GET  /agent/runs/latest
+GET  /agent/inbox
 GET  /agent/runs/{run_id}
 GET  /agent/runs/{run_id}/events
 POST /agent/runs/{run_id}/approve
@@ -825,7 +851,8 @@ http://127.0.0.1:8000
 
 当前没有复杂调度框架。
 
-也就是说，没有 LangGraph（大型 Agent 编排框架）、没有后台队列、没有自动定时器。
+也就是说，没有 LangGraph（大型 Agent 编排框架）、没有生产级后台队列、没有分布式定时器。
+当前只有一个本地 `worker` 命令，可以按间隔触发检查。
 
 当前调度方式分两条：
 
@@ -849,6 +876,13 @@ http://127.0.0.1:8000
   -> AgentRuntime 恢复执行 ToolRegistry
   -> Run 状态变成 completed
 
+后台 AgentWorker：
+你输入 trigger 或启动 worker
+  -> AgentWorker 先看 Inbox
+  -> 如果已有 waiting_for_approval 的 Run，就跳过，避免重复建议
+  -> 如果没有等待审批 Run，就调用 AgentRuntime.start_run
+  -> 新 Run 进入 waiting_for_approval 或 completed
+
 API 服务：
 你输入 serve
   -> CLI 调用 create_api_app
@@ -864,6 +898,9 @@ API 服务：
 | `demo` | `seed_demo_data` + `AgentRuntime.start_run` | 一键准备数据并创建 AgentRun |
 | `status` | `AgentRuntime.get_run` | 查看最近一次或指定 AgentRun |
 | `events` | `AgentRuntime.get_events` | 查看最近一次或指定 AgentRun 的事件流 |
+| `trigger` | `AgentWorker.trigger_once` | 手动触发一次后台检查 |
+| `inbox` | `get_agent_inbox` | 查看等待审批 Run 和 pending 任务 |
+| `worker` | `AgentWorker.trigger_once` 循环 | 按间隔自动触发检查 |
 | `approve-latest` | `AgentRuntime.approve_run` | 批准最近一次待审批动作 |
 | `serve` | `create_api_app` + `uvicorn.run` | 启动本地 API server |
 | `tick` | `run_tick` | 巡检库存 |
@@ -886,6 +923,9 @@ API 服务：
 | `demo` | 会 | 如果没数据就写 demo 数据，并写 AgentRunRecord 和 AgentRunStepRecord |
 | `status` | 不会 | 只读取最近一次或指定 AgentRun |
 | `events` | 不会 | 只读取 AgentRunStepRecord 并转成事件流 |
+| `trigger` | 会 | 如果没有等待审批 Run，会写 AgentRunRecord 和 AgentRunStepRecord |
+| `inbox` | 不会 | 只读取等待审批 Run 和 pending 任务 |
+| `worker` | 会 | 每轮可能写 AgentRunRecord 和 AgentRunStepRecord |
 | `approve-latest` | 会 | 更新最近一次 waiting AgentRun，并创建 OpsTask |
 | `serve` | 不会主动写业务数据 | 只是启动 API server；收到创建 Run 或审批请求时才会写 |
 | `tick` | 不会写业务任务 | 只写 trace（运行记录） |
@@ -910,6 +950,7 @@ Planner（计划器）只能生成建议
 Explainer（解释器）只能解释
 Guardrail（安全护栏）会要求审批
 AgentRuntime（运行时）会在需要审批时暂停
+AgentWorker（后台工作器）发现已有等待审批 Run 时默认跳过，避免重复建议
 AgentRunStatus（运行状态机）会防止非法跳步和重复执行
 ToolRegistry（工具注册表）只允许执行白名单工具
 approve/run-approve（批准）才会真正写入任务
@@ -950,6 +991,16 @@ python -m ecommerce_ops_agent.cli status
 python -m ecommerce_ops_agent.cli events
 python -m ecommerce_ops_agent.cli approve-latest
 python -m ecommerce_ops_agent.cli tasks
+```
+
+如果你想理解后台触发，接着跑：
+
+```powershell
+python -m ecommerce_ops_agent.cli seed
+python -m ecommerce_ops_agent.cli trigger
+python -m ecommerce_ops_agent.cli inbox
+python -m ecommerce_ops_agent.cli approve-latest
+python -m ecommerce_ops_agent.cli inbox
 ```
 
 每一步对应的理解重点：
@@ -1002,31 +1053,37 @@ serve：如何把当前能力暴露成本地 API
 第 2 步：ecommerce_ops_agent/agent/runtime.py
   重点看 AgentRunStatus、start_run、get_run、get_events、approve_run，理解一次 AgentRun 怎么暂停和恢复。
 
-第 3 步：ecommerce_ops_agent/app.py
+第 3 步：ecommerce_ops_agent/agent/worker.py
+  重点看 trigger_once，理解后台触发为什么不会重复创建等待审批 Run。
+
+第 4 步：ecommerce_ops_agent/agent/inbox.py
+  重点看 get_agent_inbox，理解待处理中心怎么汇总 Run 和任务。
+
+第 5 步：ecommerce_ops_agent/app.py
   重点看 run_tick、explain_sku、approve_action、list_tasks、complete_task、cancel_task。
 
-第 4 步：ecommerce_ops_agent/api.py
+第 6 步：ecommerce_ops_agent/api.py
   理解外部接口怎么调用 AgentRuntime 和任务函数。
 
-第 5 步：ecommerce_ops_agent/gateway/data_gateway.py
+第 7 步：ecommerce_ops_agent/gateway/data_gateway.py
   理解 InventoryContext（库存上下文）从哪里来。
 
-第 6 步：ecommerce_ops_agent/detectors/inventory_risk.py
+第 8 步：ecommerce_ops_agent/detectors/inventory_risk.py
   理解怎么计算“还能卖几天”和“补货要几天”。
 
-第 7 步：ecommerce_ops_agent/agent/planner.py
+第 9 步：ecommerce_ops_agent/agent/planner.py
   理解告警怎么变成补货建议。
 
-第 8 步：ecommerce_ops_agent/guardrails/policy.py
+第 10 步：ecommerce_ops_agent/guardrails/policy.py
   理解为什么建议不能直接执行，为什么需要人工审批。
 
-第 9 步：ecommerce_ops_agent/agent/explainer.py
+第 11 步：ecommerce_ops_agent/agent/explainer.py
   理解 explain SKU-A 的解释文字怎么从证据拼出来。
 
-第 10 步：ecommerce_ops_agent/tools/registry.py
+第 12 步：ecommerce_ops_agent/tools/registry.py
   理解工具白名单。
 
-第 11 步：ecommerce_ops_agent/tools/ops_tasks.py
+第 13 步：ecommerce_ops_agent/tools/ops_tasks.py
   理解 approve 后真正写数据库的位置。
 ```
 
@@ -1040,4 +1097,4 @@ memory/
 docs/superpowers/
 ```
 
-等你能说清楚 `demo -> status -> approve-latest -> tasks` 这条链路后，再回来看 `run-goal -> run-status -> run-approve`、`tick -> explain -> approve`、测试、评测、运行记录和记忆文件。
+等你能说清楚 `demo -> status -> approve-latest -> tasks` 和 `seed -> trigger -> inbox -> approve-latest` 这两条链路后，再回来看 `run-goal -> run-status -> run-approve`、`tick -> explain -> approve`、测试、评测、运行记录和记忆文件。

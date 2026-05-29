@@ -50,6 +50,7 @@ llm:
     assert config.llm.enabled is True
     assert config.llm.api_key == "local-key"
     assert config.llm.model == "env-model"
+    assert config.worker.interval_seconds == 300
 
 
 def test_cli_ask_uses_config_paths_when_cli_paths_are_omitted(tmp_path: Path):
@@ -94,3 +95,22 @@ llm:
     assert result.exit_code == 0
     assert "配置文件里的重点品备注" in result.stdout
     assert trace_path.exists()
+
+
+def test_load_agent_config_reads_worker_settings(tmp_path: Path, monkeypatch):
+    config_path = tmp_path / "agent.yaml"
+    local_config_path = tmp_path / "agent.local.yaml"
+    config_path.write_text(
+        """
+worker:
+  interval_seconds: 120
+  goal: 自动巡检库存风险
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AGENT_WORKER_INTERVAL_SECONDS", "60")
+
+    config = load_agent_config(config_path=config_path, local_config_path=local_config_path)
+
+    assert config.worker.interval_seconds == 60
+    assert config.worker.goal == "自动巡检库存风险"

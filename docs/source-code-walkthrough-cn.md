@@ -21,6 +21,8 @@ seed 初始化数据
   -> run-goal 创建一次 AgentRun
   -> status 查看最近一次 AgentRun
   -> events 查看最近一次 AgentRun 的运行事件
+  -> trigger 由 AgentWorker 触发一次后台检查
+  -> inbox 查看等待审批 Run 和 pending 任务
   -> AgentRuntime 观察库存、检测风险、生成计划、检查安全护栏
   -> 如果需要人工审批，就暂停在 waiting_for_approval
   -> run-status 查看每一步记录
@@ -29,6 +31,7 @@ seed 初始化数据
   -> ToolRegistry 执行白名单工具
   -> OpsTask 写入补货任务
   -> serve 启动本地 API 服务，给前端或其他服务调用
+  -> worker 可以按间隔循环触发检查
 ```
 
 第二条是传统命令链路：
@@ -71,6 +74,11 @@ AgentRunStatus = Agent 运行状态，用固定状态约束一次 Run 只能按�
 status_history = 状态历史，记录 created、running、waiting_for_approval 等状态变化
 events = 事件命令，查看一次 AgentRun 的运行事件流
 Runtime events = 运行事件流，把步骤记录转换成更像日志的事件列表
+AgentWorker = Agent 后台工作器，负责触发 AgentRuntime
+Inbox = 待处理中心，汇总等待审批 Run 和 pending 任务
+trigger = 触发命令，手动让 AgentWorker 检查一次
+worker = 后台循环命令，按间隔自动触发检查
+inbox = 待处理命令，查看需要人工处理的事项
 demo = 演示命令，一键 seed 并创建一次 AgentRun
 status = 状态命令，默认查看最近一次 AgentRun
 serve = 服务启动命令，启动本地 FastAPI API server
@@ -99,16 +107,17 @@ eval = evaluation，评测，用固定样例检查 Agent 是否按预期工作
 2. 第 2 节 cli.py：命令从哪里进来
 3. 第 13 节 runtime.py：AgentRun 怎么创建、暂停、恢复、输出事件
 4. 第 14 节 api.py：API 怎么调用 AgentRuntime，serve 怎么启动服务
-5. 第 3 节 app.py：传统命令的主调度怎么串起来
-6. 第 4 节 schemas.py：Agent 内部传递的数据对象
-7. 第 5 节 data_gateway.py：数据库数据怎么整理成上下文
-8. 第 6 节 inventory_risk.py：风险告警怎么产生
-9. 第 7 节 planner.py：告警怎么变成动作建议
-10. 第 8 节 intent_router.py：ask 问题怎么分流到已有能力
-11. 第 9 节 llm/client.py 和 llm/prompts.py：LLM 怎么被限制在文本层
-12. 第 10 节 policy.py：为什么动作必须人工审批
-13. 第 11 节 explainer.py：解释器怎么把结果翻译成人话
-14. 第 12 节 registry.py / ops_tasks.py：approve 后怎么真正写任务
+5. 第 15 节 worker.py / inbox.py：后台触发和待处理中心怎么工作
+6. 第 3 节 app.py：传统命令的主调度怎么串起来
+7. 第 4 节 schemas.py：Agent 内部传递的数据对象
+8. 第 5 节 data_gateway.py：数据库数据怎么整理成上下文
+9. 第 6 节 inventory_risk.py：风险告警怎么产生
+10. 第 7 节 planner.py：告警怎么变成动作建议
+11. 第 8 节 intent_router.py：ask 问题怎么分流到已有能力
+12. 第 9 节 llm/client.py 和 llm/prompts.py：LLM 怎么被限制在文本层
+13. 第 10 节 policy.py：为什么动作必须人工审批
+14. 第 11 节 explainer.py：解释器怎么把结果翻译成人话
+15. 第 12 节 registry.py / ops_tasks.py：approve 后怎么真正写任务
 ```
 
 ---
@@ -158,6 +167,7 @@ class AgentConfig:
     trace: TraceSettings
     memory: MemorySettings
     llm: LLMSettings
+    worker: WorkerSettings
 ```
 
 意思是：
@@ -178,6 +188,8 @@ llm.api_key = LLM API key，可以写在 agent.local.yaml
 llm.model = LLM 模型名
 llm.base_url = OpenAI API 地址
 llm.timeout_seconds = 请求超时时间
+worker.interval_seconds = 后台工作器检查间隔秒数
+worker.goal = 后台工作器默认触发目标
 ```
 
 ### `load_agent_config`
@@ -219,7 +231,7 @@ config.py = Agent 的配置入口。
 ecommerce_ops_agent/cli.py
 ```
 
-CLI 是 Command Line Interface（命令行界面）。你在终端里输入的 `demo`、`status`、`events`、`approve-latest`、`serve`、`seed`、`tick`、`explain`、`approve`、`tasks`、`complete`、`cancel`，都会先进入这个文件。
+CLI 是 Command Line Interface（命令行界面）。你在终端里输入的 `demo`、`status`、`events`、`trigger`、`inbox`、`worker`、`approve-latest`、`serve`、`seed`、`tick`、`explain`、`approve`、`tasks`、`complete`、`cancel`，都会先进入这个文件。
 
 一句话理解：
 
@@ -250,6 +262,9 @@ seed
 demo
 status
 events
+trigger
+inbox
+worker
 approve-latest
 serve
 tick
@@ -345,7 +360,7 @@ seed 是初始化数据，必须写入本地 SQLite 数据库。
 seed = 给 Agent 准备一套演示业务数据
 ```
 
-### 新版简洁命令：`demo` / `status` / `events` / `approve-latest` / `serve`
+### 新版简洁命令：`demo` / `status` / `events` / `trigger` / `inbox` / `approve-latest` / `serve`
 
 这几个命令可以理解成：
 
@@ -353,6 +368,8 @@ seed = 给 Agent 准备一套演示业务数据
 demo = 一键准备数据，并创建一次 AgentRun
 status = 查看最近一次 AgentRun 的当前状态
 events = 查看最近一次 AgentRun 的运行事件
+trigger = 后台工作器手动触发一次检查
+inbox = 查看等待审批 Run 和 pending 任务
 approve-latest = 批准最近一次等待审批的动作
 serve = 启动本地 API server
 ```
@@ -412,6 +429,50 @@ run_events = AgentRuntime(db_path=db_path, trace_path=trace_path).get_events(run
 ```text
 status 更像“状态页”：当前是什么状态，有哪些 action。
 events 更像“运行日志”：按顺序看 observe_inventory、detect_risk、plan_action。
+```
+
+#### `trigger`
+
+```python
+result = AgentWorker(db_path=db_path, trace_path=trace_path).trigger_once(
+    goal=config.worker.goal,
+    force=force,
+)
+```
+
+意思是：
+
+```text
+创建 AgentWorker。
+让它触发一次后台检查。
+goal 来自配置文件 worker.goal。
+```
+
+重点：
+
+```text
+trigger 不会直接执行补货工具。
+它只会创建 AgentRun。
+如果已有 waiting_for_approval 的 Run，默认跳过，避免重复建议。
+```
+
+#### `inbox`
+
+```python
+_print_inbox(get_agent_inbox(db_path))
+```
+
+意思是：
+
+```text
+读取当前待处理中心。
+打印等待审批的 Run 和 pending 任务。
+```
+
+你可以把 `inbox` 理解成：
+
+```text
+现在有哪些事情等我处理？
 ```
 
 #### `approve-latest`
@@ -3975,7 +4036,7 @@ ecommerce_ops_agent/api.py
 
 ```text
 它不是新的业务逻辑。
-它只是把 AgentRuntime 和任务函数包装成 HTTP API。
+它只是把 AgentRuntime、AgentWorker、Inbox 和任务函数包装成 HTTP API。
 ```
 
 入口是：
@@ -4006,6 +4067,10 @@ def create_api_app(db_path: Path, trace_path: Path) -> FastAPI:
 class CreateRunRequest(BaseModel):
     goal: str
 
+class TriggerRunRequest(BaseModel):
+    goal: str = DEFAULT_WORKER_GOAL
+    force: bool = False
+
 class ApproveRunRequest(BaseModel):
     action_id: str
 ```
@@ -4014,6 +4079,7 @@ class ApproveRunRequest(BaseModel):
 
 ```text
 POST /agent/runs 需要 JSON 里有 goal。
+POST /agent/runs/trigger 可以不传 JSON；传的话可以覆盖 goal 或 force。
 POST /agent/runs/{run_id}/approve 需要 JSON 里有 action_id。
 ```
 
@@ -4049,6 +4115,57 @@ def create_run(request: CreateRunRequest) -> dict:
 ```
 
 这和 CLI 的 `run-goal` 是同一件事。
+
+### `/agent/runs/trigger`：后台触发一次检查
+
+```python
+@app.post("/agent/runs/trigger")
+def trigger_run(request: TriggerRunRequest | None = None) -> dict:
+    request = request or TriggerRunRequest()
+    return AgentWorker(db_path=db_path, trace_path=trace_path).trigger_once(
+        goal=request.goal,
+        force=request.force,
+    ).model_dump()
+```
+
+意思是：
+
+```text
+收到 HTTP 请求。
+如果没有请求体，就使用默认 goal 和 force=false。
+然后调用 AgentWorker.trigger_once。
+```
+
+这和 CLI 的 `trigger` 是同一件事。
+
+### `/agent/runs/latest`：查看最近一次运行
+
+```python
+@app.get("/agent/runs/latest")
+def latest_run() -> dict:
+    return AgentRuntime(db_path=db_path, trace_path=trace_path).get_latest_run().model_dump()
+```
+
+意思是：
+
+```text
+不需要传 run_id。
+直接返回最近一次 AgentRun。
+```
+
+### `/agent/inbox`：查看待处理中心
+
+```python
+@app.get("/agent/inbox")
+def get_inbox() -> dict:
+    return get_agent_inbox(db_path).model_dump()
+```
+
+意思是：
+
+```text
+返回等待审批的 AgentRun 和 pending 任务。
+```
 
 ### `/agent/runs/{run_id}`：查看运行
 
@@ -4206,7 +4323,135 @@ http://127.0.0.1:8000
 
 ---
 
-## 15. 最佳阅读顺序
+## 15. `worker.py` / `inbox.py`：后台触发和待处理中心
+
+文件路径：
+
+```text
+ecommerce_ops_agent/agent/worker.py
+ecommerce_ops_agent/agent/inbox.py
+```
+
+这两个文件可以理解成：
+
+```text
+worker.py = 让 Agent 可以被后台触发
+inbox.py = 告诉你现在有哪些事情需要人处理
+```
+
+### `AgentWorker.trigger_once`
+
+```python
+def trigger_once(self, goal: str = DEFAULT_WORKER_GOAL, force: bool = False):
+    inbox = get_agent_inbox(self.db_path)
+    existing_waiting_run_ids = [run.run_id for run in inbox.waiting_runs]
+```
+
+意思是：
+
+```text
+触发检查前，先看待处理中心。
+如果已经有 Run 在等待审批，就先拿到这些 run_id。
+```
+
+后面：
+
+```python
+if existing_waiting_run_ids and not force:
+    return WorkerTriggerResult(
+        triggered=False,
+        skipped=True,
+        reason="已有等待审批的 AgentRun，跳过本次后台触发。",
+        existing_waiting_run_ids=existing_waiting_run_ids,
+    )
+```
+
+意思是：
+
+```text
+如果已经有等待审批 Run，并且你没有 force（强制触发），
+后台工作器就不再创建新的 Run。
+```
+
+为什么要这样？
+
+```text
+因为后台 Agent 如果每 5 分钟都发现同一个库存风险，
+不应该每 5 分钟都生成一条重复审批。
+它应该等你先处理当前待审批事项。
+```
+
+如果没有等待审批 Run：
+
+```python
+run = self.runtime.start_run(goal=goal)
+```
+
+意思是：
+
+```text
+真正创建 AgentRun 的还是 AgentRuntime。
+AgentWorker 只是负责触发，不负责判断风险、不负责执行工具。
+```
+
+一句话总结：
+
+```text
+AgentWorker = 后台触发器。
+它让 Agent 可以自己产生待办，但不越过审批。
+```
+
+### `get_agent_inbox`
+
+```python
+waiting_runs = session.exec(
+    select(AgentRunRecord)
+    .where(AgentRunRecord.status == AgentRunStatus.WAITING_FOR_APPROVAL)
+).all()
+```
+
+意思是：
+
+```text
+查出所有正在等待人工审批的 AgentRun。
+```
+
+然后：
+
+```python
+pending_tasks = session.exec(
+    select(OpsTask).where(OpsTask.status == "pending")
+).all()
+```
+
+意思是：
+
+```text
+查出所有还没完成或取消的本地运营任务。
+```
+
+最后返回：
+
+```text
+AgentInboxView(
+  waiting_runs_count,
+  waiting_actions_count,
+  pending_tasks_count,
+  waiting_runs,
+  pending_tasks
+)
+```
+
+一句话总结：
+
+```text
+Inbox = Agent 的待办中心。
+它不做决策，也不执行工具，只回答“现在还有什么等人处理”。
+```
+
+---
+
+## 16. 最佳阅读顺序
 
 建议你不要按文件夹顺序读，而是按运行链路读。
 
@@ -4226,37 +4471,40 @@ http://127.0.0.1:8000
 4. 第 14 节：api.py
    看懂 API 怎么复用 AgentRuntime，以及 serve 怎么启动本地服务。
 
-5. 第 3 节：app.py
+5. 第 15 节：worker.py / inbox.py
+   看懂后台触发和待处理中心。
+
+6. 第 3 节：app.py
    看懂 tick、approve、explain 三条传统命令主线。
 
-6. 第 4 节：schemas.py
+7. 第 4 节：schemas.py
    看懂 Alert、ActionProposal、InventoryExplanation。
 
-7. 第 5 节：data_gateway.py
+8. 第 5 节：data_gateway.py
    看懂 context 是怎么来的。
 
-8. 第 6 节：inventory_risk.py
+9. 第 6 节：inventory_risk.py
    看懂 Alert 是怎么生成的。
 
-9. 第 7 节：planner.py
+10. 第 7 节：planner.py
    看懂 ActionProposal 是怎么生成的。
 
-10. 第 8 节：intent_router.py
+11. 第 8 节：intent_router.py
    看懂 ask 问题怎么被分到 explain、tick、report。
 
-11. 第 9 节：llm/client.py / llm/prompts.py
+12. 第 9 节：llm/client.py / llm/prompts.py
    看懂 LLM 为什么只能润色文字，不能改变业务判断。
 
-12. 第 10 节：policy.py
+13. 第 10 节：policy.py
    看懂为什么必须 approve。
 
-13. 第 11 节：explainer.py
+14. 第 11 节：explainer.py
    看懂 explain 为什么和 tick 不矛盾。
 
-14. 第 12 节：registry.py / ops_tasks.py
+15. 第 12 节：registry.py / ops_tasks.py
    看懂 approve 或 run-approve 后到底哪里写数据库。
 
-15. 回到第 3 节 app.py 的 list_tasks / complete_task / cancel_task
+16. 回到第 3 节 app.py 的 list_tasks / complete_task / cancel_task
    看懂任务如何从 pending 变成 completed 或 cancelled。
 ```
 
@@ -4282,21 +4530,24 @@ data/models.py = 数据库表定义
 7. run-status 为什么能看到每一步？
 8. events 为什么能像日志一样显示运行过程？
 9. run-approve 为什么能恢复同一次 Run？
-10. serve 为什么只是启动 API，不代表 Agent 自动执行？
-11. tick 为什么不会创建任务？
-12. Alert 是谁生成的？
-13. ActionProposal 是谁生成的？
-14. GuardrailPolicy 为什么要存在？
-15. approve 为什么要重新跑 tick？
-16. explain 为什么不会写 OpsTask？
-17. ToolRegistry 为什么能防止乱执行工具？
-18. create_restock_task 在哪里真正写数据库？
-19. ask 为什么不是自由聊天，而是先经过 IntentRouter？
-20. reject 为什么不执行工具，但仍然要写 AgentDecision？
-21. LLM 为什么只能改写 explanation/report 文本，不能改库存风险判断？
-22. tasks 为什么只是查看任务，不执行采购？
-23. complete/cancel 为什么只更新本地任务状态，不自动修改真实库存？
-24. tick 为什么会跳过已有 pending 补货任务对应的重复 action？
+10. trigger 为什么能触发检查，但不会直接创建任务？
+11. inbox 为什么能集中看到等待审批 Run 和 pending 任务？
+12. AgentWorker 为什么默认跳过已有等待审批 Run？
+13. serve 为什么只是启动 API，不代表 Agent 自动执行？
+14. tick 为什么不会创建任务？
+15. Alert 是谁生成的？
+16. ActionProposal 是谁生成的？
+17. GuardrailPolicy 为什么要存在？
+18. approve 为什么要重新跑 tick？
+19. explain 为什么不会写 OpsTask？
+20. ToolRegistry 为什么能防止乱执行工具？
+21. create_restock_task 在哪里真正写数据库？
+22. ask 为什么不是自由聊天，而是先经过 IntentRouter？
+23. reject 为什么不执行工具，但仍然要写 AgentDecision？
+24. LLM 为什么只能改写 explanation/report 文本，不能改库存风险判断？
+25. tasks 为什么只是查看任务，不执行采购？
+26. complete/cancel 为什么只更新本地任务状态，不自动修改真实库存？
+27. tick 为什么会跳过已有 pending 补货任务对应的重复 action？
 ```
 
 如果你能把这些问题说清楚，就说明当前版本的 Agent 主链路已经读懂了。

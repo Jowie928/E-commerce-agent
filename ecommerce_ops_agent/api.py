@@ -3,7 +3,9 @@ from pathlib import Path
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel
 
+from ecommerce_ops_agent.agent.inbox import get_agent_inbox
 from ecommerce_ops_agent.agent.runtime import AgentRuntime
+from ecommerce_ops_agent.agent.worker import AgentWorker, DEFAULT_WORKER_GOAL
 from ecommerce_ops_agent.app import (
     cancel_task,
     complete_task,
@@ -13,6 +15,11 @@ from ecommerce_ops_agent.app import (
 
 class CreateRunRequest(BaseModel):
     goal: str
+
+
+class TriggerRunRequest(BaseModel):
+    goal: str = DEFAULT_WORKER_GOAL
+    force: bool = False
 
 
 class ApproveRunRequest(BaseModel):
@@ -40,6 +47,25 @@ def create_api_app(db_path: Path, trace_path: Path) -> FastAPI:
         return AgentRuntime(db_path=db_path, trace_path=trace_path).start_run(
             goal=request.goal
         ).model_dump()
+
+    @app.post("/agent/runs/trigger")
+    def trigger_run(request: TriggerRunRequest | None = None) -> dict:
+        request = request or TriggerRunRequest()
+        return AgentWorker(db_path=db_path, trace_path=trace_path).trigger_once(
+            goal=request.goal,
+            force=request.force,
+        ).model_dump()
+
+    @app.get("/agent/runs/latest")
+    def latest_run() -> dict:
+        try:
+            return AgentRuntime(db_path=db_path, trace_path=trace_path).get_latest_run().model_dump()
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.get("/agent/inbox")
+    def get_inbox() -> dict:
+        return get_agent_inbox(db_path).model_dump()
 
     @app.get("/agent/runs/{run_id}")
     def get_run(run_id: str) -> dict:

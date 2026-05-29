@@ -1,11 +1,14 @@
 from pathlib import Path
+from time import sleep
 
 import typer
 from rich.console import Console
 from rich.table import Table
 from sqlmodel import select
 
+from ecommerce_ops_agent.agent.inbox import get_agent_inbox
 from ecommerce_ops_agent.agent.runtime import AgentRuntime
+from ecommerce_ops_agent.agent.worker import AgentWorker
 from ecommerce_ops_agent.api import create_api_app
 from ecommerce_ops_agent.app import (
     answer_question,
@@ -265,6 +268,64 @@ def serve(
     api_app = create_api_app(db_path=db_path, trace_path=trace_path)
     console.print(f"Serving API on http://{host}:{port}")
     _run_api_server(api_app, host=host, port=port)
+
+
+@app.command()
+def trigger(
+    force: bool = False,
+    db_path: Path | None = None,
+    trace_path: Path | None = None,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    local_config_path: Path = DEFAULT_LOCAL_CONFIG_PATH,
+) -> None:
+    """手动触发一次后台检查；有待审批 Run 时默认跳过，避免重复建议。"""
+    config = _load_config(config_path, local_config_path)
+    db_path = db_path or config.database.path
+    trace_path = trace_path or config.trace.path
+    result = AgentWorker(db_path=db_path, trace_path=trace_path).trigger_once(
+        goal=config.worker.goal,
+        force=force,
+    )
+    _print_trigger_result(result)
+
+
+@app.command()
+def inbox(
+    db_path: Path | None = None,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    local_config_path: Path = DEFAULT_LOCAL_CONFIG_PATH,
+) -> None:
+    """查看当前需要人工处理的 AgentRun 和本地任务。"""
+    config = _load_config(config_path, local_config_path)
+    db_path = db_path or config.database.path
+    _print_inbox(get_agent_inbox(db_path))
+
+
+@app.command()
+def worker(
+    interval_seconds: int | None = None,
+    max_cycles: int | None = None,
+    force: bool = False,
+    db_path: Path | None = None,
+    trace_path: Path | None = None,
+    config_path: Path = DEFAULT_CONFIG_PATH,
+    local_config_path: Path = DEFAULT_LOCAL_CONFIG_PATH,
+) -> None:
+    """启动后台工作器，按间隔自动触发检查；本地试用可传 --max-cycles。"""
+    config = _load_config(config_path, local_config_path)
+    db_path = db_path or config.database.path
+    trace_path = trace_path or config.trace.path
+    interval_seconds = interval_seconds or config.worker.interval_seconds
+    agent_worker = AgentWorker(db_path=db_path, trace_path=trace_path)
+    cycles = 0
+    console.print(f"Worker started. interval={interval_seconds}s")
+    while max_cycles is None or cycles < max_cycles:
+        result = agent_worker.trigger_once(goal=config.worker.goal, force=force)
+        _print_trigger_result(result)
+        cycles += 1
+        if max_cycles is not None and cycles >= max_cycles:
+            break
+        sleep(interval_seconds)
 
 
 @app.command()
@@ -605,6 +666,60 @@ def _print_run(run) -> None:
     for step in run.steps:
         table.add_row(step.step_name, step.status, step.summary)
     console.print(table)
+
+
+def _print_trigger_result(result) -> None:
+    if result.skipped:
+        console.print(result.reason)
+        if result.existing_waiting_run_ids:
+            console.print(f"Existing runs: {', '.join(result.existing_waiting_run_ids)}")
+        return
+    if result.run is not None:
+        _print_run(result.run)
+
+
+def _print_inbox(inbox_view) -> None:
+    console.print(
+        "Inbox: "
+        f"{inbox_view.waiting_runs_count} waiting run(s), "
+        f"{inbox_view.waiting_actions_count} waiting action(s), "
+        f"{inbox_view.pending_tasks_count} pending task(s)."
+    )
+    waiting_action_ids = [
+        action_id
+        for run in inbox_view.waiting_runs
+        for action_id in run.action_ids
+    ]
+    if waiting_action_ids:
+        console.print(f"Waiting actions: {', '.join(waiting_action_ids)}")
+
+    run_table = Table(title="Waiting AgentRuns")
+    run_table.add_column("Run")
+    run_table.add_column("Status")
+    run_table.add_column("Actions")
+    run_table.add_column("Goal")
+    for run in inbox_view.waiting_runs:
+        run_table.add_row(
+            run.run_id,
+            run.status,
+            ", ".join(run.action_ids),
+            run.goal,
+        )
+    console.print(run_table)
+
+    task_table = Table(title="Pending OpsTasks")
+    task_table.add_column("Task")
+    task_table.add_column("SKU")
+    task_table.add_column("Qty")
+    task_table.add_column("Supplier")
+    for task in inbox_view.pending_tasks:
+        task_table.add_row(
+            task.task_id,
+            task.sku,
+            str(task.suggested_quantity or ""),
+            task.supplier_code or "",
+        )
+    console.print(task_table)
 
 
 if __name__ == "__main__":

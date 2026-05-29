@@ -60,3 +60,33 @@ def test_api_creates_runtime_run_and_approves_it(tmp_path: Path):
     tasks_response = client.get("/tasks")
     assert tasks_response.status_code == 200
     assert tasks_response.json()["tasks"][0]["task_id"] == "TASK-ACT-RESTOCK-SKU-A"
+
+
+def test_api_exposes_trigger_latest_run_and_inbox(tmp_path: Path):
+    db_path, trace_path = _seed_demo(tmp_path)
+    client = TestClient(create_api_app(db_path=db_path, trace_path=trace_path))
+
+    trigger_response = client.post("/agent/runs/trigger")
+
+    assert trigger_response.status_code == 200
+    triggered = trigger_response.json()
+    assert triggered["triggered"] is True
+    assert triggered["run"]["status"] == "waiting_for_approval"
+
+    latest_response = client.get("/agent/runs/latest")
+    assert latest_response.status_code == 200
+    assert latest_response.json()["run_id"] == triggered["run"]["run_id"]
+
+    inbox_response = client.get("/agent/inbox")
+    assert inbox_response.status_code == 200
+    inbox = inbox_response.json()
+    assert inbox["waiting_runs_count"] == 1
+    assert inbox["waiting_actions_count"] == 2
+    assert "ACT-RESTOCK-SKU-A" in inbox["waiting_runs"][0]["action_ids"]
+
+    skipped_response = client.post("/agent/runs/trigger")
+    assert skipped_response.status_code == 200
+    skipped = skipped_response.json()
+    assert skipped["triggered"] is False
+    assert skipped["skipped"] is True
+    assert skipped["existing_waiting_run_ids"] == [triggered["run"]["run_id"]]

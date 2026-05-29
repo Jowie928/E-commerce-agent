@@ -418,3 +418,73 @@ def test_cli_serve_starts_api_app_from_config(tmp_path, monkeypatch):
         "host": "0.0.0.0",
         "port": 9010,
     }
+
+
+def test_cli_trigger_and_inbox_show_background_work_queue(tmp_path):
+    db_path = tmp_path / "worker.db"
+    trace_path = tmp_path / "worker-trace.jsonl"
+    config_path = tmp_path / "agent.yaml"
+    local_config_path = tmp_path / "agent.local.yaml"
+    config_path.write_text(
+        "\n".join(
+            [
+                "database:",
+                f"  path: {db_path.as_posix()}",
+                "trace:",
+                f"  path: {trace_path.as_posix()}",
+                "memory:",
+                "  path: memory",
+                "worker:",
+                "  interval_seconds: 300",
+                "  goal: 检查库存并提出补货建议",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    init_db(db_path)
+    seed_demo_data(db_path)
+
+    runner = CliRunner()
+    trigger_result = runner.invoke(
+        app,
+        [
+            "trigger",
+            "--config-path",
+            str(config_path),
+            "--local-config-path",
+            str(local_config_path),
+        ],
+    )
+
+    assert trigger_result.exit_code == 0
+    assert "waiting_for_approval" in trigger_result.stdout
+    assert "ACT-RESTOCK-SKU-A" in trigger_result.stdout
+
+    inbox_result = runner.invoke(
+        app,
+        [
+            "inbox",
+            "--config-path",
+            str(config_path),
+            "--local-config-path",
+            str(local_config_path),
+        ],
+    )
+
+    assert inbox_result.exit_code == 0
+    assert "Waiting AgentRuns" in inbox_result.stdout
+    assert "ACT-RESTOCK-SKU-A" in inbox_result.stdout
+
+    skipped_result = runner.invoke(
+        app,
+        [
+            "trigger",
+            "--config-path",
+            str(config_path),
+            "--local-config-path",
+            str(local_config_path),
+        ],
+    )
+
+    assert skipped_result.exit_code == 0
+    assert "已有等待审批的 AgentRun" in skipped_result.stdout

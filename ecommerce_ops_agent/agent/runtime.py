@@ -236,6 +236,10 @@ class AgentRuntime:
             ],
         )
 
+    def get_latest_run(self, status: str | None = None) -> AgentRunView:
+        run = self._load_latest_run_record(status=status)
+        return self.get_run(run.run_id)
+
     def get_events(self, run_id: str) -> list[AgentRunEventView]:
         self._load_run_record(run_id)
         with get_session(self.db_path) as session:
@@ -341,3 +345,14 @@ class AgentRuntime:
             if run is None:
                 raise ValueError(f"未找到运行 {run_id}")
             return run
+
+    def _load_latest_run_record(self, status: str | None = None) -> AgentRunRecord:
+        with get_session(self.db_path) as session:
+            statement = select(AgentRunRecord)
+            if status is not None:
+                statement = statement.where(AgentRunRecord.status == status)
+            runs = session.exec(statement).all()
+            if not runs:
+                label = f"状态为 {status} 的 AgentRun" if status else "AgentRun"
+                raise ValueError(f"未找到{label}")
+            return max(runs, key=lambda run: (run.created_at, run.id or 0))
