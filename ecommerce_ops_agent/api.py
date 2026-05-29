@@ -6,6 +6,7 @@ from sqlmodel import select
 
 from ecommerce_ops_agent.agent.inbox import get_agent_inbox
 from ecommerce_ops_agent.agent.runtime import AgentRuntime
+from ecommerce_ops_agent.agent.scheduler import AgentScheduler
 from ecommerce_ops_agent.agent.worker import AgentWorker, DEFAULT_WORKER_GOAL
 from ecommerce_ops_agent.app import (
     cancel_task,
@@ -22,6 +23,16 @@ class CreateRunRequest(BaseModel):
 
 class TriggerRunRequest(BaseModel):
     goal: str = DEFAULT_WORKER_GOAL
+    force: bool = False
+
+
+class UpdateScheduleRequest(BaseModel):
+    enabled: bool | None = None
+    interval_seconds: int | None = None
+    goal: str | None = None
+
+
+class RunScheduleNowRequest(BaseModel):
     force: bool = False
 
 
@@ -86,13 +97,59 @@ def create_api_app(db_path: Path, trace_path: Path, api_token: str | None = None
     def get_inbox(_auth: None = Depends(require_auth)) -> dict:
         return get_agent_inbox(db_path).model_dump()
 
+    @app.get("/agent/schedule")
+    def get_schedule(_auth: None = Depends(require_auth)) -> dict:
+        return AgentScheduler(db_path=db_path, trace_path=trace_path).get_schedule().model_dump()
+
+    @app.put("/agent/schedule")
+    def update_schedule(
+        request: UpdateScheduleRequest,
+        _auth: None = Depends(require_auth),
+    ) -> dict:
+        try:
+            return AgentScheduler(db_path=db_path, trace_path=trace_path).update_schedule(
+                enabled=request.enabled,
+                interval_seconds=request.interval_seconds,
+                goal=request.goal,
+            ).model_dump()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/agent/schedule/pause")
+    def pause_schedule(_auth: None = Depends(require_auth)) -> dict:
+        return AgentScheduler(db_path=db_path, trace_path=trace_path).pause().model_dump()
+
+    @app.post("/agent/schedule/resume")
+    def resume_schedule(_auth: None = Depends(require_auth)) -> dict:
+        return AgentScheduler(db_path=db_path, trace_path=trace_path).resume().model_dump()
+
+    @app.post("/agent/schedule/run-now")
+    def run_schedule_now(
+        request: RunScheduleNowRequest | None = None,
+        _auth: None = Depends(require_auth),
+    ) -> dict:
+        request = request or RunScheduleNowRequest()
+        return AgentScheduler(db_path=db_path, trace_path=trace_path).run_now(
+            force=request.force,
+        ).model_dump()
+
     @app.get("/agent/worker/status")
     def get_worker_status(_auth: None = Depends(require_auth)) -> dict:
-        with get_session(db_path) as session:
-            jobs = session.exec(select(WorkerJobRecord)).all()
-        latest_job = max(jobs, key=lambda job: (job.started_at, job.id or 0)) if jobs else None
+        recent_jobs = _list_worker_jobs(db_path=db_path, limit=5)
+        latest_job = recent_jobs[0] if recent_jobs else None
         return {
             "latest_job": _job_to_dict(latest_job) if latest_job is not None else None,
+            "recent_jobs": [_job_to_dict(job) for job in recent_jobs],
+        }
+
+    @app.get("/agent/worker/jobs")
+    def get_worker_jobs(limit: int = 10, _auth: None = Depends(require_auth)) -> dict:
+        bounded_limit = max(1, min(limit, 100))
+        return {
+            "jobs": [
+                _job_to_dict(job)
+                for job in _list_worker_jobs(db_path=db_path, limit=bounded_limit)
+            ]
         }
 
     @app.post("/agent/worker/jobs/{job_id}/retry")
@@ -189,6 +246,16 @@ def create_api_app(db_path: Path, trace_path: Path, api_token: str | None = None
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return app
+
+
+def _list_worker_jobs(db_path: Path, limit: int) -> list[WorkerJobRecord]:
+    with get_session(db_path) as session:
+        jobs = session.exec(select(WorkerJobRecord)).all()
+    return sorted(
+        jobs,
+        key=lambda job: (job.started_at, job.id or 0),
+        reverse=True,
+    )[:limit]
 
 
 def _job_to_dict(job: WorkerJobRecord) -> dict:

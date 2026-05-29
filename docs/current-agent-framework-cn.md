@@ -141,6 +141,8 @@ seed（生成假数据）
 | events | 事件命令 | 默认查看最近一次 AgentRun 的运行事件流 |
 | Runtime events | 运行事件流 | 把步骤记录转换成更像运行日志的事件列表 |
 | AgentWorker | Agent 后台工作器 | 手动或按间隔触发 AgentRun，默认不重复创建等待审批 Run |
+| AgentScheduler | Agent 调度器 | 读取持久化调度状态，决定什么时候自动触发 worker |
+| AgentScheduleRecord | Agent 调度记录 | 保存 enabled、interval_seconds、goal、next_run_at、last_run_at |
 | WorkerJobRecord | worker job 记录/后台任务运行记录 | 保存每次后台触发的 job_id、状态、失败原因、重试关系 |
 | WorkerLockRecord | worker lock/后台运行锁 | 避免同一个本地数据库里两个 worker 同时触发 |
 | retry-job | 重试失败后台任务 | 针对 failed worker job 创建新的 retry job |
@@ -151,6 +153,7 @@ seed（生成假数据）
 | demo | 演示命令 | 一键 seed 并创建一次 AgentRun |
 | status | 状态命令 | 默认查看最近一次 AgentRun |
 | serve | 服务启动命令 | 启动本地 FastAPI API server |
+| serve --with-worker | 服务+后台调度 | 启动 API server 的同时启动 AgentScheduler |
 | approve-latest | 批准最近动作 | 默认批准最近一次待审批动作 |
 | IntentRouter | 意图路由器 | 把 `ask` 问题分到解释、风险、动作建议或报告 |
 | Report | 运营报告 | 汇总当前风险、建议动作和待处理任务 |
@@ -192,6 +195,11 @@ CLI（命令行入口） / API（外部接口）
   |      +--> AgentRuntime（真正创建 AgentRun）
   |      +--> retry-job（失败 job 可手动重试）
   |
+  +--> AgentScheduler（调度器：serve --with-worker / schedule API 使用）
+  |      |
+  |      +--> AgentScheduleRecord（调度状态：enabled/interval/next_run_at）
+  |      +--> AgentWorker（到期或 run-now 时触发一次）
+  |
   +--> App Workflow（应用工作流：tick/explain/ask/report/approve 使用）
          |
          +--> IntentRouter（意图路由器：判断 ask 问题要走哪个能力）
@@ -217,6 +225,7 @@ CLI（命令行入口） / API（外部接口）
 | CLI | 命令行入口 | `ecommerce_ops_agent/cli.py` |
 | API | 外部接口 | `ecommerce_ops_agent/api.py` |
 | AgentRuntime | Agent 运行时/调度核心 | `ecommerce_ops_agent/agent/runtime.py` |
+| AgentScheduler | Agent 调度器 | `ecommerce_ops_agent/agent/scheduler.py` |
 | AgentWorker | Agent 后台工作器 | `ecommerce_ops_agent/agent/worker.py` |
 | Inbox | 待处理中心 | `ecommerce_ops_agent/agent/inbox.py` |
 | App Workflow | 应用工作流/调度中心 | `ecommerce_ops_agent/app.py` |
@@ -865,7 +874,7 @@ http://127.0.0.1:8000
 当前没有复杂调度框架。
 
 也就是说，没有 LangGraph（大型 Agent 编排框架）、没有生产级后台队列、没有分布式定时器。
-当前有一个本地 `worker` 命令，可以按间隔触发检查；同时有 `WorkerJobRecord` 记录每次后台触发，有 `WorkerLockRecord` 避免本地并发触发，还有 `retry-job` 让失败 job 可以被手动重试。
+当前有一个本地 `worker` 命令，可以按间隔触发检查；同时有 `AgentScheduler` 读取数据库里的 `AgentScheduleRecord`，让 API 可以暂停、恢复、立即触发和查看调度状态。`WorkerJobRecord` 会记录每次后台触发，`WorkerLockRecord` 避免本地并发触发，`retry-job` 让失败 job 可以被手动重试。
 
 当前调度方式分两条：
 
@@ -899,12 +908,19 @@ http://127.0.0.1:8000
   -> 新 Run 进入 waiting_for_approval 或 completed
   -> job 最后记录为 completed/skipped/failed
 
+持久化 AgentScheduler：
+你输入 serve --with-worker，或调用 /agent/schedule/run-now
+  -> AgentScheduler 读取 AgentScheduleRecord
+  -> enabled=false 时不自动触发
+  -> enabled=true 且 next_run_at 到期时，调用 AgentWorker.trigger_once
+  -> 触发后更新 last_run_at 和 next_run_at
+
 API 服务：
 你输入 serve
   -> CLI 调用 create_api_app
   -> uvicorn 启动 FastAPI server
   -> 如果配置了 API token，请求要带 X-Agent-Token
-  -> 前端或其他服务可以调用 /ready、/agent/runs、/events、/approve、/tasks、/agent/worker/status
+  -> 前端或其他服务可以调用 /ready、/agent/runs、/events、/approve、/tasks、/agent/schedule、/agent/worker/status
 ```
 
 对应关系：
@@ -919,6 +935,7 @@ API 服务：
 | `inbox` | `get_agent_inbox` | 查看等待审批 Run 和 pending 任务 |
 | `worker` | `AgentWorker.trigger_once` 循环 | 按间隔自动触发检查 |
 | `retry-job JOB_ID` | `AgentWorker.retry_failed_job` | 重试一个 failed worker job |
+| `serve --with-worker` | `AgentScheduler.run_loop` | 启动 API server 的同时启动后台调度 |
 | `approve-latest` | `AgentRuntime.approve_run` | 批准最近一次待审批动作 |
 | `serve` | `create_api_app` + `uvicorn.run` | 启动本地 API server |
 | `tick` | `run_tick` | 巡检库存 |
@@ -945,6 +962,7 @@ API 服务：
 | `inbox` | 不会 | 只读取等待审批 Run 和 pending 任务 |
 | `worker` | 会 | 每轮写 WorkerJobRecord；可能写 AgentRunRecord 和 AgentRunStepRecord |
 | `retry-job` | 会 | 为 failed worker job 写一条新的 retry WorkerJobRecord，可能创建 AgentRun |
+| `serve --with-worker` | 会 | 启动时会写或更新 AgentScheduleRecord；到期后可能写 WorkerJobRecord 和 AgentRunRecord |
 | `approve-latest` | 会 | 更新最近一次 waiting AgentRun，创建 OpsTask，并写 AuditLogRecord |
 | `serve` | 不会主动写业务数据 | 只是启动 API server；收到创建 Run、审批、重试或任务处理请求时才会写 |
 | `tick` | 不会写业务任务 | 只写 trace（运行记录） |
@@ -1079,34 +1097,37 @@ serve：如何把当前能力暴露成本地 API
 第 3 步：ecommerce_ops_agent/agent/worker.py
   重点看 trigger_once、retry_failed_job，理解后台触发、job 记录、运行锁和失败重试。
 
-第 4 步：ecommerce_ops_agent/agent/inbox.py
+第 4 步：ecommerce_ops_agent/agent/scheduler.py
+  重点看 get_schedule、pause、resume、run_now、run_due_once，理解调度状态怎么控制 worker。
+
+第 5 步：ecommerce_ops_agent/agent/inbox.py
   重点看 get_agent_inbox，理解待处理中心怎么汇总 Run 和任务。
 
-第 5 步：ecommerce_ops_agent/app.py
+第 6 步：ecommerce_ops_agent/app.py
   重点看 run_tick、explain_sku、approve_action、list_tasks、complete_task、cancel_task。
 
-第 6 步：ecommerce_ops_agent/api.py
+第 7 步：ecommerce_ops_agent/api.py
   理解外部接口怎么调用 AgentRuntime 和任务函数。
 
-第 7 步：ecommerce_ops_agent/gateway/data_gateway.py
+第 8 步：ecommerce_ops_agent/gateway/data_gateway.py
   理解 InventoryContext（库存上下文）从哪里来。
 
-第 8 步：ecommerce_ops_agent/detectors/inventory_risk.py
+第 9 步：ecommerce_ops_agent/detectors/inventory_risk.py
   理解怎么计算“还能卖几天”和“补货要几天”。
 
-第 9 步：ecommerce_ops_agent/agent/planner.py
+第 10 步：ecommerce_ops_agent/agent/planner.py
   理解告警怎么变成补货建议。
 
-第 10 步：ecommerce_ops_agent/guardrails/policy.py
+第 11 步：ecommerce_ops_agent/guardrails/policy.py
   理解为什么建议不能直接执行，为什么需要人工审批。
 
-第 11 步：ecommerce_ops_agent/agent/explainer.py
+第 12 步：ecommerce_ops_agent/agent/explainer.py
   理解 explain SKU-A 的解释文字怎么从证据拼出来。
 
-第 12 步：ecommerce_ops_agent/tools/registry.py
+第 13 步：ecommerce_ops_agent/tools/registry.py
   理解工具白名单。
 
-第 13 步：ecommerce_ops_agent/tools/ops_tasks.py
+第 14 步：ecommerce_ops_agent/tools/ops_tasks.py
   理解 approve 后真正写数据库的位置。
 ```
 

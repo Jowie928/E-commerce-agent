@@ -420,6 +420,84 @@ def test_cli_serve_starts_api_app_from_config(tmp_path, monkeypatch):
     }
 
 
+def test_cli_serve_with_worker_starts_scheduler_thread(tmp_path, monkeypatch):
+    db_path = tmp_path / "serve-worker.db"
+    trace_path = tmp_path / "serve-worker-trace.jsonl"
+    config_path = tmp_path / "agent.yaml"
+    local_config_path = tmp_path / "agent.local.yaml"
+    config_path.write_text(
+        "\n".join(
+            [
+                "database:",
+                f"  path: {db_path.as_posix()}",
+                "trace:",
+                f"  path: {trace_path.as_posix()}",
+                "memory:",
+                "  path: memory",
+                "worker:",
+                "  interval_seconds: 17",
+                "  goal: 自动巡检库存风险",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    captured = {}
+
+    def fake_start_scheduler_thread(
+        *,
+        db_path,
+        trace_path,
+        interval_seconds,
+        goal,
+    ):
+        captured["worker"] = {
+            "db_path": db_path,
+            "trace_path": trace_path,
+            "interval_seconds": interval_seconds,
+            "goal": goal,
+        }
+        return object()
+
+    def fake_run_api_server(api_app, host: str, port: int) -> None:
+        captured["api"] = {
+            "title": api_app.title,
+            "host": host,
+            "port": port,
+        }
+
+    monkeypatch.setattr(
+        "ecommerce_ops_agent.cli._start_scheduler_thread",
+        fake_start_scheduler_thread,
+        raising=False,
+    )
+    monkeypatch.setattr(
+        "ecommerce_ops_agent.cli._run_api_server",
+        fake_run_api_server,
+    )
+
+    result = CliRunner().invoke(
+        app,
+        [
+            "serve",
+            "--with-worker",
+            "--config-path",
+            str(config_path),
+            "--local-config-path",
+            str(local_config_path),
+        ],
+    )
+
+    assert result.exit_code == 0
+    assert captured["api"]["title"] == "E-commerce Ops Agent API"
+    assert captured["worker"] == {
+        "db_path": db_path,
+        "trace_path": trace_path,
+        "interval_seconds": 17,
+        "goal": "自动巡检库存风险",
+    }
+    assert "Worker scheduler started" in result.stdout
+
+
 def test_cli_trigger_and_inbox_show_background_work_queue(tmp_path):
     db_path = tmp_path / "worker.db"
     trace_path = tmp_path / "worker-trace.jsonl"

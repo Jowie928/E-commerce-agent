@@ -1,4 +1,5 @@
 from pathlib import Path
+from threading import Thread
 from time import sleep
 
 import typer
@@ -8,6 +9,7 @@ from sqlmodel import select
 
 from ecommerce_ops_agent.agent.inbox import get_agent_inbox
 from ecommerce_ops_agent.agent.runtime import AgentRuntime
+from ecommerce_ops_agent.agent.scheduler import AgentScheduler
 from ecommerce_ops_agent.agent.worker import AgentWorker
 from ecommerce_ops_agent.api import create_api_app
 from ecommerce_ops_agent.app import (
@@ -79,6 +81,29 @@ def _run_api_server(api_app, host: str, port: int) -> None:
     except ImportError as exc:
         raise typer.BadParameter("启动 API server 需要安装 uvicorn。") from exc
     uvicorn.run(api_app, host=host, port=port)
+
+
+def _start_scheduler_thread(
+    *,
+    db_path: Path,
+    trace_path: Path,
+    interval_seconds: int,
+    goal: str,
+) -> Thread:
+    scheduler = AgentScheduler(
+        db_path=db_path,
+        trace_path=trace_path,
+        default_interval_seconds=interval_seconds,
+        default_goal=goal,
+    )
+    scheduler.resume()
+    thread = Thread(
+        target=scheduler.run_loop,
+        kwargs={"poll_seconds": min(interval_seconds, 5)},
+        daemon=True,
+    )
+    thread.start()
+    return thread
 
 
 @app.callback()
@@ -261,6 +286,7 @@ def approve_latest(
 def serve(
     host: str = "127.0.0.1",
     port: int = 8000,
+    with_worker: bool = False,
     db_path: Path | None = None,
     trace_path: Path | None = None,
     config_path: Path = DEFAULT_CONFIG_PATH,
@@ -275,6 +301,14 @@ def serve(
         trace_path=trace_path,
         api_token=config.security.api_token,
     )
+    if with_worker:
+        _start_scheduler_thread(
+            db_path=db_path,
+            trace_path=trace_path,
+            interval_seconds=config.worker.interval_seconds,
+            goal=config.worker.goal,
+        )
+        console.print("Worker scheduler started")
     console.print(f"Serving API on http://{host}:{port}")
     _run_api_server(api_app, host=host, port=port)
 

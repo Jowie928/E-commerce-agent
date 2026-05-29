@@ -1,6 +1,6 @@
 # E-commerce Ops Agent
 
-一个透明、可控、可评测的电商运营 Agent demo。当前版本聚焦库存和补货风险：生成 demo 数据，主动扫描库存风险，按销量、补货周期、安全库存、MOQ 和供应商库存计算补货建议，经过人工 approve 后写入任务记录，并支持查看、完成和取消本地任务。新版增加了 `AgentRuntime`、`AgentWorker`、`Inbox`、worker job 记录、运行锁、失败重试、API token 鉴权和审计日志，可以把一次目标执行记录成可暂停、可恢复的 Agent run（Agent 运行），也可以由后台工作器触发检查并汇总待处理事项。
+一个透明、可控、可评测的电商运营 Agent demo。当前版本聚焦库存和补货风险：生成 demo 数据，主动扫描库存风险，按销量、补货周期、安全库存、MOQ 和供应商库存计算补货建议，经过人工 approve 后写入任务记录，并支持查看、完成和取消本地任务。新版增加了 `AgentRuntime`、`AgentWorker`、`AgentScheduler`、`Inbox`、worker job 记录、运行锁、失败重试、API token 鉴权和审计日志，可以把一次目标执行记录成可暂停、可恢复的 Agent run（Agent 运行），也可以由可持久化调度器触发检查并汇总待处理事项。
 
 ## 项目定位
 
@@ -44,7 +44,7 @@ python -m ecommerce_ops_agent.cli inbox
 - `status`: 查看最近一次 AgentRun；也可以传 RUN_ID 查看指定运行。
 - `events`: 查看最近一次 AgentRun 的运行事件流；也可以传 RUN_ID 查看指定运行。
 - `approve-latest`: 批准最近一次等待审批的 AgentRun 的第一个动作。
-- `serve`: 启动本地 FastAPI server，供前端或其他服务调用。
+- `serve`: 启动本地 FastAPI server，供前端或其他服务调用；可加 `--with-worker` 同时启动后台调度器。
 - `trigger`: 手动触发一次后台检查；如果已有待审批 AgentRun，默认跳过，避免重复建议。
 - `inbox`: 查看当前等待审批的 AgentRun 和 pending OpsTask。
 - `worker`: 启动后台工作器，按间隔自动触发检查；本地试用可传 `--max-cycles`。
@@ -89,7 +89,13 @@ API 是 Application Programming Interface（应用程序接口）。当前 `ecom
 - `POST /agent/runs/trigger`: 由 AgentWorker 触发一次后台检查。
 - `GET /agent/runs/latest`: 查看最近一次 AgentRun。
 - `GET /agent/inbox`: 查看等待审批 Run 和 pending 任务。
+- `GET /agent/schedule`: 查看持久化调度状态。
+- `PUT /agent/schedule`: 修改是否启用、检查间隔和默认目标。
+- `POST /agent/schedule/pause`: 暂停后台调度。
+- `POST /agent/schedule/resume`: 恢复后台调度。
+- `POST /agent/schedule/run-now`: 立即触发一次调度运行。
 - `GET /agent/worker/status`: 查看最近一次 worker job。
+- `GET /agent/worker/jobs`: 查看最近 N 次 worker job。
 - `POST /agent/worker/jobs/{job_id}/retry`: 重试一个失败的 worker job。
 - `GET /agent/runs/{run_id}`: 查看一次 AgentRun 的状态和步骤。
 - `GET /agent/runs/{run_id}/events`: 查看一次 AgentRun 的运行事件流。
@@ -102,6 +108,12 @@ API 是 Application Programming Interface（应用程序接口）。当前 `ecom
 
 ```powershell
 python -m ecommerce_ops_agent.cli serve
+```
+
+如果想让 API server 同时启动后台调度器：
+
+```powershell
+python -m ecommerce_ops_agent.cli serve --with-worker
 ```
 
 如果配置了 `security.api_token` 或环境变量 `AGENT_API_TOKEN`，除 `/health` 外的 API 请求需要带请求头：

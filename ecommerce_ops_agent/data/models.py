@@ -148,6 +148,17 @@ class WorkerLockRecord(SQLModel, table=True):
     expires_at: datetime
 
 
+class AgentScheduleRecord(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    schedule_id: str = Field(default="default", index=True, unique=True)
+    enabled: bool = Field(default=False, index=True)
+    interval_seconds: int = 300
+    goal: str
+    next_run_at: datetime | None = Field(default=None, index=True)
+    last_run_at: datetime | None = None
+    updated_at: datetime = Field(default_factory=utc_now)
+
+
 class AuditLogRecord(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     event_id: str = Field(index=True, unique=True)

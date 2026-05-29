@@ -32,6 +32,8 @@ seed 初始化数据
   -> OpsTask 写入补货任务
   -> serve 启动本地 API 服务，给前端或其他服务调用
   -> worker 可以按间隔循环触发检查
+  -> serve --with-worker 启动 API 服务时也启动 AgentScheduler
+  -> /agent/schedule 可以查看、暂停、恢复、立即触发调度
   -> worker 每次触发会写 WorkerJobRecord，并用 WorkerLockRecord 防并发
   -> retry-job 可以重试 failed worker job
   -> approve/complete/cancel/reject 会写 AuditLogRecord 审计日志
@@ -78,6 +80,8 @@ status_history = 状态历史，记录 created、running、waiting_for_approval 
 events = 事件命令，查看一次 AgentRun 的运行事件流
 Runtime events = 运行事件流，把步骤记录转换成更像日志的事件列表
 AgentWorker = Agent 后台工作器，负责触发 AgentRuntime
+AgentScheduler = Agent 调度器，负责根据数据库里的调度状态触发 AgentWorker
+AgentScheduleRecord = Agent 调度记录，保存 enabled、interval_seconds、goal、next_run_at、last_run_at
 WorkerJobRecord = worker job 记录，保存后台触发的状态、失败原因和重试关系
 WorkerLockRecord = worker lock，后台运行锁，避免本地并发触发
 retry-job = 重试命令，针对 failed worker job 创建新的 retry job
@@ -117,7 +121,7 @@ eval = evaluation，评测，用固定样例检查 Agent 是否按预期工作
 2. 第 2 节 cli.py：命令从哪里进来
 3. 第 13 节 runtime.py：AgentRun 怎么创建、暂停、恢复、输出事件
 4. 第 14 节 api.py：API 怎么调用 AgentRuntime，serve 怎么启动服务，token 和审计字段怎么传
-5. 第 15 节 worker.py / inbox.py：后台触发、job 记录、运行锁、失败重试和待处理中心怎么工作
+5. 第 15 节 scheduler.py / worker.py / inbox.py：调度器、后台触发、job 记录、运行锁、失败重试和待处理中心怎么工作
 6. 第 3 节 app.py：传统命令的主调度怎么串起来
 7. 第 4 节 schemas.py：Agent 内部传递的数据对象
 8. 第 5 节 data_gateway.py：数据库数据怎么整理成上下文
@@ -243,7 +247,7 @@ config.py = Agent 的配置入口。
 ecommerce_ops_agent/cli.py
 ```
 
-CLI 是 Command Line Interface（命令行界面）。你在终端里输入的 `demo`、`status`、`events`、`trigger`、`inbox`、`worker`、`retry-job`、`approve-latest`、`serve`、`seed`、`tick`、`explain`、`approve`、`tasks`、`complete`、`cancel`，都会先进入这个文件。
+CLI 是 Command Line Interface（命令行界面）。你在终端里输入的 `demo`、`status`、`events`、`trigger`、`inbox`、`worker`、`retry-job`、`approve-latest`、`serve`、`serve --with-worker`、`seed`、`tick`、`explain`、`approve`、`tasks`、`complete`、`cancel`，都会先进入这个文件。
 
 一句话理解：
 
@@ -280,6 +284,7 @@ worker
 retry-job
 approve-latest
 serve
+serve --with-worker
 tick
 approve
 tasks
@@ -4236,22 +4241,82 @@ def get_inbox() -> dict:
 返回等待审批的 AgentRun 和 pending 任务。
 ```
 
-### `/agent/worker/status`：查看最近一次后台任务
+### `/agent/schedule`：查看和修改调度状态
 
 ```python
-@app.get("/agent/worker/status")
-def get_worker_status(_auth: None = Depends(require_auth)) -> dict:
-    jobs = session.exec(select(WorkerJobRecord)).all()
-    latest_job = max(jobs, key=lambda job: (job.started_at, job.id or 0)) if jobs else None
-    return {"latest_job": _job_to_dict(latest_job) if latest_job is not None else None}
+@app.get("/agent/schedule")
+def get_schedule() -> dict:
+    return AgentScheduler(db_path=db_path, trace_path=trace_path).get_schedule().model_dump()
+
+@app.put("/agent/schedule")
+def update_schedule(request: UpdateScheduleRequest) -> dict:
+    return AgentScheduler(db_path=db_path, trace_path=trace_path).update_schedule(
+        enabled=request.enabled,
+        interval_seconds=request.interval_seconds,
+        goal=request.goal,
+    ).model_dump()
 ```
 
 意思是：
 
 ```text
-读取所有 WorkerJobRecord。
-找到 started_at 最新的一条。
-返回最近一次后台触发的状态。
+GET /agent/schedule = 看当前调度状态。
+PUT /agent/schedule = 修改是否启用、检查间隔、默认目标。
+```
+
+返回里最重要的是：
+
+```text
+enabled = 是否启用自动调度
+interval_seconds = 间隔秒数
+goal = 调度触发时使用的目标
+next_run_at = 下次运行时间
+last_run_at = 上次运行时间
+```
+
+暂停、恢复、立即运行：
+
+```python
+@app.post("/agent/schedule/pause")
+def pause_schedule() -> dict:
+    return AgentScheduler(...).pause().model_dump()
+
+@app.post("/agent/schedule/resume")
+def resume_schedule() -> dict:
+    return AgentScheduler(...).resume().model_dump()
+
+@app.post("/agent/schedule/run-now")
+def run_schedule_now(request: RunScheduleNowRequest | None = None) -> dict:
+    return AgentScheduler(...).run_now(force=request.force).model_dump()
+```
+
+一句话理解：
+
+```text
+schedule API = 外部系统控制 Agent 自动运行的开关和节奏。
+它不是审批接口，也不会直接创建 OpsTask。
+它最多触发出一个等待审批的 AgentRun。
+```
+
+### `/agent/worker/status`：查看最近一次后台任务
+
+```python
+@app.get("/agent/worker/status")
+def get_worker_status(_auth: None = Depends(require_auth)) -> dict:
+    recent_jobs = _list_worker_jobs(db_path=db_path, limit=5)
+    latest_job = recent_jobs[0] if recent_jobs else None
+    return {
+        "latest_job": _job_to_dict(latest_job) if latest_job is not None else None,
+        "recent_jobs": [_job_to_dict(job) for job in recent_jobs],
+    }
+```
+
+意思是：
+
+```text
+读取最近 5 次 WorkerJobRecord。
+第一条是 latest_job。
+recent_jobs 可以看最近几次后台触发的历史。
 ```
 
 `latest_job` 里会看到：
@@ -4265,6 +4330,22 @@ skipped_reason = 为什么跳过
 error_message = 为什么失败
 retry_count = 当前是第几次重试
 retry_of_job_id = 如果这是 retry job，它重试的是哪条旧 job
+```
+
+### `/agent/worker/jobs`：查看 worker job 历史
+
+```python
+@app.get("/agent/worker/jobs")
+def get_worker_jobs(limit: int = 10) -> dict:
+    return {"jobs": [_job_to_dict(job) for job in _list_worker_jobs(...)]}
+```
+
+意思是：
+
+```text
+返回最近 N 次后台任务运行记录。
+默认 limit 是 10。
+最大限制为 100，避免一次返回太多。
 ```
 
 ### `/agent/worker/jobs/{job_id}/retry`：重试失败后台任务
@@ -4468,20 +4549,59 @@ http://127.0.0.1:8000
 
 ---
 
-## 15. `worker.py` / `inbox.py`：后台触发和待处理中心
+## 15. `scheduler.py` / `worker.py` / `inbox.py`：调度、后台触发和待处理中心
 
 文件路径：
 
 ```text
+ecommerce_ops_agent/agent/scheduler.py
 ecommerce_ops_agent/agent/worker.py
 ecommerce_ops_agent/agent/inbox.py
 ```
 
-这两个文件可以理解成：
+这三个文件可以理解成：
 
 ```text
+scheduler.py = 决定什么时候自动触发 worker
 worker.py = 让 Agent 可以被后台触发，并记录每次后台触发是否成功
 inbox.py = 告诉你现在有哪些事情需要人处理
+```
+
+### `AgentScheduler`
+
+这段代码可以理解成：
+
+```text
+AgentScheduler 不负责判断库存风险，也不负责执行补货工具。
+它只负责读取调度状态，并在时间到了的时候调用 AgentWorker。
+```
+
+整体流程：
+
+```text
+1. get_schedule 读取或创建 AgentScheduleRecord
+2. pause 把 enabled 改成 false
+3. resume 把 enabled 改成 true，并设置 next_run_at
+4. run_now 立即调用 AgentWorker.trigger_once
+5. run_due_once 只有 enabled=true 且 next_run_at 到期才触发
+6. run_loop 在后台线程里循环调用 run_due_once
+```
+
+关键字段：
+
+```text
+enabled = 是否启用自动调度
+interval_seconds = 每隔多少秒检查一次
+goal = 触发 AgentRuntime 时使用的目标
+next_run_at = 下次应该运行的时间
+last_run_at = 上次运行的时间
+```
+
+一句话总结：
+
+```text
+AgentScheduler = Agent 的调度控制面。
+它把“自动运行状态”从命令行循环里拿出来，写进数据库，并通过 API 暴露出来。
 ```
 
 ### `AgentWorker.trigger_once`
@@ -4770,8 +4890,8 @@ Inbox = Agent 的待办中心。
 4. 第 14 节：api.py
    看懂 API 怎么复用 AgentRuntime，token 怎么检查，审计字段怎么传，以及 serve 怎么启动本地服务。
 
-5. 第 15 节：worker.py / inbox.py
-   看懂后台触发、job 记录、运行锁、失败重试和待处理中心。
+5. 第 15 节：scheduler.py / worker.py / inbox.py
+   看懂调度器、后台触发、job 记录、运行锁、失败重试和待处理中心。
 
 6. 第 3 节：app.py
    看懂 tick、approve、explain 三条传统命令主线。

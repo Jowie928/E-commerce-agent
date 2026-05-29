@@ -238,6 +238,31 @@ python -m ecommerce_ops_agent.cli worker --max-cycles 1
 python -m ecommerce_ops_agent.cli worker --interval-seconds 300
 ```
 
+## AgentScheduler
+
+AgentScheduler 是 Agent 调度器。Scheduler 的意思是“调度器”，这里指“决定什么时候自动触发 AgentWorker 的组件”。
+
+它和 `worker` 命令的区别是：
+
+```text
+worker 命令 = 当前终端进程里直接循环触发。
+AgentScheduler = 把调度状态写进数据库，再按这个状态决定是否触发。
+```
+
+系统内部做什么：
+
+```text
+1. 读取 AgentScheduleRecord
+2. 如果 enabled=false，就不触发
+3. 如果 enabled=true，并且 next_run_at 已经到了，就调用 AgentWorker.trigger_once
+4. 触发后更新 last_run_at 和 next_run_at
+5. 每次触发仍然会写 WorkerJobRecord
+```
+
+涉及代码文件：`ecommerce_ops_agent/agent/scheduler.py`、`ecommerce_ops_agent/agent/worker.py`、`ecommerce_ops_agent/data/models.py`。
+
+为什么这样设计：它让 Agent 的“是否自动运行、多久运行一次、下次什么时候运行”变成可查看、可暂停、可恢复的状态，而不是只藏在一个正在运行的命令行循环里。
+
 ## agent retry-job
 
 用户看到什么：CLI 输出新的 retry job 结果。如果重试成功，会看到新的 job_id 和对应 AgentRun；如果原 job 不是 failed，或者已经达到最大重试次数，会报错。
@@ -258,16 +283,17 @@ python -m ecommerce_ops_agent.cli retry-job JOB-FAILED
 
 用户看到什么：CLI 显示 API server 启动地址，默认是 `http://127.0.0.1:8000`。
 
-系统内部做什么：`serve` 读取配置文件，创建 `create_api_app(db_path, trace_path, api_token=config.security.api_token)`，然后用 uvicorn 启动 FastAPI app。如果配置了 `security.api_token` 或环境变量 `AGENT_API_TOKEN`，除 `/health` 外的 API 请求都必须带 `X-Agent-Token` 请求头。
+系统内部做什么：`serve` 读取配置文件，创建 `create_api_app(db_path, trace_path, api_token=config.security.api_token)`，然后用 uvicorn 启动 FastAPI app。如果配置了 `security.api_token` 或环境变量 `AGENT_API_TOKEN`，除 `/health` 外的 API 请求都必须带 `X-Agent-Token` 请求头。加 `--with-worker` 时，CLI 还会启动一个后台线程，运行 `AgentScheduler.run_loop()`。
 
-涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/api.py`。
+涉及代码文件：`ecommerce_ops_agent/cli.py`、`ecommerce_ops_agent/api.py`、`ecommerce_ops_agent/agent/scheduler.py`。
 
-为什么这样设计：这一步让 Agent 不再只能通过命令行试用。前端、脚本或其他服务可以通过 HTTP 调用同一套 AgentRuntime。
+为什么这样设计：这一步让 Agent 不再只能通过命令行试用。前端、脚本或其他服务可以通过 HTTP 调用同一套 AgentRuntime。`serve --with-worker` 则让它更像一个常驻 Agent 服务：API 负责控制，调度器负责按时间产生待办。
 
 示例：
 
 ```powershell
 python -m ecommerce_ops_agent.cli serve
+python -m ecommerce_ops_agent.cli serve --with-worker
 python -m ecommerce_ops_agent.cli serve --host 0.0.0.0 --port 9010
 ```
 
@@ -395,7 +421,13 @@ POST /agent/runs
 POST /agent/runs/trigger
 GET  /agent/runs/latest
 GET  /agent/inbox
+GET  /agent/schedule
+PUT  /agent/schedule
+POST /agent/schedule/pause
+POST /agent/schedule/resume
+POST /agent/schedule/run-now
 GET  /agent/worker/status
+GET  /agent/worker/jobs
 POST /agent/worker/jobs/{job_id}/retry
 GET  /agent/runs/{run_id}
 GET  /agent/runs/{run_id}/events
@@ -423,8 +455,26 @@ GET /agent/runs/latest
 GET /agent/inbox
   -> get_agent_inbox
 
+GET /agent/schedule
+  -> AgentScheduler.get_schedule
+
+PUT /agent/schedule
+  -> AgentScheduler.update_schedule
+
+POST /agent/schedule/pause
+  -> AgentScheduler.pause
+
+POST /agent/schedule/resume
+  -> AgentScheduler.resume
+
+POST /agent/schedule/run-now
+  -> AgentScheduler.run_now，再调用 AgentWorker.trigger_once
+
 GET /agent/worker/status
-  -> 读取最近一次 WorkerJobRecord
+  -> 读取最近一次 WorkerJobRecord 和最近 5 次 job
+
+GET /agent/worker/jobs
+  -> 读取最近 N 次 WorkerJobRecord
 
 POST /agent/worker/jobs/{job_id}/retry
   -> AgentWorker.retry_failed_job
@@ -448,6 +498,6 @@ POST /tasks/{task_id}/cancel
   -> cancel_task，并写 AuditLogRecord
 ```
 
-涉及代码文件：`ecommerce_ops_agent/api.py`、`ecommerce_ops_agent/agent/runtime.py`、`ecommerce_ops_agent/agent/worker.py`、`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/observability/audit.py`。
+涉及代码文件：`ecommerce_ops_agent/api.py`、`ecommerce_ops_agent/agent/runtime.py`、`ecommerce_ops_agent/agent/scheduler.py`、`ecommerce_ops_agent/agent/worker.py`、`ecommerce_ops_agent/app.py`、`ecommerce_ops_agent/observability/audit.py`。
 
 当前注意点：API 已有启动命令、自动化测试、本地 token 鉴权和审计日志。它仍然不是完整生产权限体系：还没有用户登录、角色权限、限流、HTTPS 部署配置和数据库迁移。
